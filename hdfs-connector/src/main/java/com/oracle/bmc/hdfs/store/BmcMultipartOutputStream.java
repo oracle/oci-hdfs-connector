@@ -5,6 +5,9 @@
  */
 package com.oracle.bmc.hdfs.store;
 
+import com.oracle.bmc.hdfs.retrier.ObjectStorageRetryConfiguration;
+import com.oracle.bmc.retrier.RetryConfiguration;
+
 import com.google.common.collect.ImmutableList;
 import com.oracle.bmc.hdfs.BmcProperties;
 import com.oracle.bmc.hdfs.monitoring.OCIMetricKeys;
@@ -72,8 +75,7 @@ public class BmcMultipartOutputStream extends BmcOutputStream {
     private final RetryMetricsCollector retryMetricsCollector;
     protected final boolean isNewFlow;
     protected final UploadConfiguration uploadConfiguration;
-    private final long retryTimeoutInSeconds;
-    private final long retryResetThresholdInSeconds;
+    private final RetryConfiguration requestRetryConfiguration;
 
     Map<Integer, CommitMultipartUploadPartDetails> partDetails = Collections.synchronizedMap(new HashMap<>());
 
@@ -201,8 +203,7 @@ public class BmcMultipartOutputStream extends BmcOutputStream {
         this.retryMetricsCollector = retryMetricsCollector;
         this.isNewFlow = isNewFlow;
         this.uploadConfiguration = uploadConfiguration;
-        this.retryTimeoutInSeconds = propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_IN_SECONDS);
-        this.retryResetThresholdInSeconds = propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS);
+        this.requestRetryConfiguration = ObjectStorageRetryConfiguration.forRequests(propertyAccessor);
     }
 
     /**
@@ -306,16 +307,14 @@ public class BmcMultipartOutputStream extends BmcOutputStream {
                 .uploadId(uploadId)
                 .build();
 
-        try (RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE_ABORT_MULTIPART,
-                retryTimeoutInSeconds, retryResetThresholdInSeconds)) {
+        try (RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE_ABORT_MULTIPART)) {
             objectStorage.abortMultipartUpload(abortMultipartUploadRequest.toBuilder()
                     .retryConfiguration(collector.getRetryConfiguration())
                     .build());
         } catch (Exception e) {
             // Abort operation is critical to clean up the uncommitted parts. Add one more attempt for this operation.
             if (!(e instanceof BmcException) || ((BmcException) e).getStatusCode() != 404) {
-                try (RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE_ABORT_MULTIPART,
-                        retryTimeoutInSeconds, retryResetThresholdInSeconds)) {
+                try (RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE_ABORT_MULTIPART)) {
                     objectStorage.abortMultipartUpload(abortMultipartUploadRequest.toBuilder()
                             .retryConfiguration(collector.getRetryConfiguration())
                             .build());
@@ -367,8 +366,7 @@ public class BmcMultipartOutputStream extends BmcOutputStream {
 
         partUploadPhaser.register();
         parallelUploadExecutor.submit(() -> {
-            try (RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE_PART,
-                    retryTimeoutInSeconds, retryResetThresholdInSeconds)){
+            try (RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE_PART)){
                 Failsafe.with(retryPolicy()).run(() -> {
                     try (InputStream is =
                                  new WrappedFixedLengthByteArrayInputStream(bytesToWrite, 0, writeLength)) {
@@ -501,8 +499,7 @@ public class BmcMultipartOutputStream extends BmcOutputStream {
             createMultipartUploadRequestBuilder.opcChecksumAlgorithm(ChecksumAlgorithm.Crc32C);
         }
 
-        try (RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE_CREATE_MULTIPART,
-                retryTimeoutInSeconds, retryResetThresholdInSeconds)) {
+        try (RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE_CREATE_MULTIPART)) {
             String ifNoneMatch = ObjectStorageUtils.getIfNoneMatchHeader(request.isAllowOverwrite());
             final CreateMultipartUploadRequest createMultipartUploadRequest =
                     createMultipartUploadRequestBuilder
@@ -528,8 +525,7 @@ public class BmcMultipartOutputStream extends BmcOutputStream {
                 .partsToExclude(ImmutableList.of())
                 .partsToCommit(ImmutableList.copyOf(partDetails.values()))
                 .build();
-        try (RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE_COMMIT_MULTIPART,
-                retryTimeoutInSeconds, retryResetThresholdInSeconds)) {
+        try (RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE_COMMIT_MULTIPART)) {
             final CommitMultipartUploadRequest commitMultipartUploadRequest = CommitMultipartUploadRequest.builder()
                     .namespaceName(namespaceName)
                     .bucketName(bucketName)

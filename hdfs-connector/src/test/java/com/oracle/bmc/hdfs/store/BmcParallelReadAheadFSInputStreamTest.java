@@ -46,6 +46,7 @@ public class BmcParallelReadAheadFSInputStreamTest {
     @Mock private BmcPropertyAccessor.Accessor<Integer> mockIntegerAccessor;
     private FileSystem.Statistics statistics;
     @Mock private BmcPropertyAccessor.Accessor<Long> mockLongAccessor;
+    @Mock private BmcPropertyAccessor.Accessor<Boolean> mockBooleanAccessor;
 
     @Before
     public void setup() {
@@ -55,6 +56,7 @@ public class BmcParallelReadAheadFSInputStreamTest {
         when(mockLongAccessor.get(eq(BmcProperties.RETRY_TIMEOUT_IN_SECONDS))).thenReturn(30L);
         when(mockLongAccessor.get(eq(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS))).thenReturn(0L);
         when(mockPropAccessor.asLong()).thenReturn(mockLongAccessor);
+        when(mockPropAccessor.asBoolean()).thenReturn(mockBooleanAccessor);
     }
 
     @Test

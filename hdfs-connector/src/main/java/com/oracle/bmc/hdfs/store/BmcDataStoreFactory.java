@@ -1,9 +1,11 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
 package com.oracle.bmc.hdfs.store;
+
+import com.oracle.bmc.hdfs.retrier.ObjectStorageRetryConfiguration;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -74,6 +76,7 @@ import javax.ws.rs.client.Client;
 import javax.ws.rs.client.ClientBuilder;
 import javax.ws.rs.client.WebTarget;
 import javax.ws.rs.core.MediaType;
+import javax.net.ssl.SSLException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -144,12 +147,98 @@ public class BmcDataStoreFactory {
 
         OCIMonitorPluginHandler monPluginHandler = initMonitoringConsumerPlugins(propertyAccessor, bucket, namespace);
 
+        // The SDK client is still needed for metadata, writes, sequential reads, and
+        // synchronous vectored reads when the optional async transport is enabled.
+        ObjectStorage objectStorage = this.createClient(propertyAccessor);
+        AsyncRangeGetTransport asyncRangeGetTransport = createAsyncRangeGetTransport(propertyAccessor);
         return new BmcDataStore(
                 propertyAccessor,
-                this.createClient(propertyAccessor),
+                objectStorage,
                 namespaceName,
                 bucket,
-                statistics, monPluginHandler);
+                statistics,
+                monPluginHandler,
+                asyncRangeGetTransport);
+    }
+
+    /**
+     * Builds the optional transport-native vectored GET path. Unsupported authentication or
+     * transport customizations deliberately fall back to the existing synchronous implementation
+     * so enabling this flag cannot change their request semantics.
+     *
+     * @return The async transport, or {@code null} when async is disabled, the configured
+     *         stream or client is unsupported, or transport initialization fails.
+     */
+    AsyncRangeGetTransport createAsyncRangeGetTransport(
+            BmcPropertyAccessor propertyAccessor) {
+        // Honor the vectored rollback switch before initializing any Netty resources.
+        if (!propertyAccessor.asBoolean().get(BmcProperties.VECTORED_READ_ENABLED)
+                || !propertyAccessor.asBoolean().get(BmcProperties.VECTORED_READ_ASYNC_ENABLED)) {
+            return null;
+        }
+        if (StringUtils.isNotBlank(propertyAccessor.asString().get(BmcProperties.READ_STREAM_CLASS))
+                || propertyAccessor.asBoolean().get(BmcProperties.IN_MEMORY_READ_BUFFER)
+                || propertyAccessor.asBoolean().get(BmcProperties.READ_AHEAD)) {
+            LOG.warn("Async vectored I/O is available only for the direct read stream; "
+                    + "using the configured custom, in-memory, or read-ahead stream");
+            return null;
+        }
+        if (propertyAccessor.asString().get(BmcProperties.OBJECT_STORE_CLIENT_CLASS) != null) {
+            LOG.warn("Async vectored I/O is unavailable with a custom Object Storage client; "
+                    + "using synchronous vectored I/O");
+            return null;
+        }
+        if (StringUtils.isNotBlank(propertyAccessor.asString().get(BmcProperties.HTTP_PROXY_URI))) {
+            LOG.warn("Async vectored I/O is unavailable with an HTTP proxy; "
+                    + "using synchronous vectored I/O");
+            return null;
+        }
+        String delegationTokenFilePath = System.getenv(OCI_DELEGATION_TOKEN_FILE) != null
+                ? System.getenv(OCI_DELEGATION_TOKEN_FILE)
+                : propertyAccessor.asString().get(BmcProperties.OCI_DELEGATION_TOKEN_FILEPATH);
+        if (delegationTokenFilePath != null) {
+            LOG.warn("Async vectored I/O is unavailable with a delegation token; "
+                    + "using synchronous vectored I/O");
+            return null;
+        }
+
+        int ioThreads = propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_ASYNC_IO_THREADS);
+        // Async connection and admission limits are shared by this datastore's streams.
+        int maximumConnections =
+                propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_CONCURRENCY);
+        int maximumPendingAcquires =
+                propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_QUEUE_CAPACITY);
+        // Apply the same configured or SDK-default timeouts to the async transport.
+        ClientConfiguration defaultClientConfiguration = ClientConfiguration.builder().build();
+        Integer configuredConnectionTimeout =
+                propertyAccessor.asInteger().get(BmcProperties.CONNECTION_TIMEOUT_MILLIS);
+        Integer configuredReadTimeout =
+                propertyAccessor.asInteger().get(BmcProperties.READ_TIMEOUT_MILLIS);
+        int connectionTimeoutMillis = configuredConnectionTimeout == null
+                ? defaultClientConfiguration.getConnectionTimeoutMillis()
+                : configuredConnectionTimeout;
+        int readTimeoutMillis = configuredReadTimeout == null
+                ? defaultClientConfiguration.getReadTimeoutMillis()
+                : configuredReadTimeout;
+        try {
+            AsyncRangeGetTransport transport = new OciNettyRangeGetTransport(
+                    getEndpoint(propertyAccessor),
+                    createAuthenticator(propertyAccessor),
+                    ioThreads,
+                    maximumConnections,
+                    maximumPendingAcquires,
+                    connectionTimeoutMillis,
+                    readTimeoutMillis);
+            LOG.info("Async vectored I/O enabled with {} Netty event-loop threads, {} connections, "
+                            + "and {} pending acquires",
+                    ioThreads,
+                    maximumConnections,
+                    maximumPendingAcquires);
+            return transport;
+        } catch (SSLException | RuntimeException e) {
+            LOG.warn("Unable to initialize async vectored I/O; using synchronous vectored I/O", e);
+            return null;
+        }
     }
 
     private OCIMonitorPluginHandler initMonitoringConsumerPlugins(BmcPropertyAccessor propertyAccessor,
@@ -533,34 +622,8 @@ public class BmcDataStoreFactory {
                 CircuitBreakerUtils.getNoCircuitBreakerConfiguration());
         }
 
-        // Set the retry strategy for the client
-        final long retryTimeoutInSeconds =
-                propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_IN_SECONDS);
-
-        // If the retryMaxSleepInSeconds is not defined, then go for ExponentialBackOffDelayStrategy, otherwise
-        // go for ResettingExponential (Delay exponentially goes up till retryMaxSleepInSeconds and then resets)
-        final long resetThresholdInSeconds =
-                propertyAccessor
-                        .asLong()
-                        .get(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS);
-        final long retryJitterInMillis =
-                propertyAccessor
-                        .asLong()
-                        .get(BmcProperties.RETRY_JITTER_IN_MILLIS);
-
-        LOG.info("Setting retry timeout to {} seconds", retryTimeoutInSeconds);
         clientConfigurationBuilder.retryConfiguration(
-                RetryConfiguration.builder()
-                        .terminationStrategy(
-                                MaxTimeTerminationStrategy.ofSeconds(retryTimeoutInSeconds))
-                        .delayStrategy(
-                                resetThresholdInSeconds <= 0
-                                        ? new ExponentialBackoffDelayStrategy(
-                                                Duration.ofSeconds(retryTimeoutInSeconds)
-                                                        .toMillis())
-                                        : new ResettingExponentialBackoffStrategy(
-                                                resetThresholdInSeconds, retryJitterInMillis))
-                        .build());
+                ObjectStorageRetryConfiguration.forClient(propertyAccessor));
 
         final ClientConfiguration clientConfig = clientConfigurationBuilder.build();
         final BasicAuthenticationDetailsProvider authDetailsProvider =

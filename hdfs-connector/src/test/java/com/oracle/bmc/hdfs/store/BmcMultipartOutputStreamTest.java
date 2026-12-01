@@ -77,6 +77,31 @@ public class BmcMultipartOutputStreamTest {
     }
 
     @Test
+    public void recoveryConfigurationReachesCreatePartAndCommitRequests() throws IOException {
+        when(mockBooleanAccessor.get(BmcProperties.RETRY_BACKOFF_CAPPED)).thenReturn(true);
+        when(mockBooleanAccessor.get(BmcProperties.RETRY_CIRCUIT_BREAKER_OPEN_ENABLED)).thenReturn(true);
+        when(mockLongAccessor.get(BmcProperties.RETRY_JITTER_IN_MILLIS)).thenReturn(200L);
+        normalWrites();
+        org.mockito.ArgumentCaptor<CreateMultipartUploadRequest> create =
+                org.mockito.ArgumentCaptor.forClass(CreateMultipartUploadRequest.class);
+        org.mockito.ArgumentCaptor<UploadPartRequest> part = org.mockito.ArgumentCaptor.forClass(UploadPartRequest.class);
+        org.mockito.ArgumentCaptor<CommitMultipartUploadRequest> commit =
+                org.mockito.ArgumentCaptor.forClass(CommitMultipartUploadRequest.class);
+        verify(objectStorage).createMultipartUpload(create.capture());
+        verify(objectStorage, times(2)).uploadPart(part.capture());
+        verify(objectStorage).commitMultipartUpload(commit.capture());
+        for (RetryConfiguration config : new RetryConfiguration[] {create.getValue().getRetryConfiguration(),
+                part.getValue().getRetryConfiguration(), commit.getValue().getRetryConfiguration()}) {
+            org.junit.Assert.assertTrue(config.getDelayStrategy()
+                    instanceof com.oracle.bmc.hdfs.waiter.CappedExponentialBackoffStrategy);
+            org.junit.Assert.assertTrue(config.getRetryCondition().shouldBeRetried(
+                    BmcException.createClientSide("open",
+                            com.oracle.bmc.circuitbreaker.CallNotAllowedException.createCallNotAllowedException("open", false),
+                            null, null)));
+        }
+    }
+
+    @Test
     public void normalWrites() throws IOException {
         String bucket = "test-bucket";
         String namespace = "testing";

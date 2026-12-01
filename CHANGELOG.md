@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/).
+
+## 3.4.1.0.0.6 - 2026-11-25
+
+### Added
+
+- Native Hadoop vectored reads that merge nearby ranges into fewer Object Storage GET requests and fetch independent ranges in parallel, including requests from compatible Parquet readers.
+- Optional Netty transport for direct-stream vectored reads, with configurable concurrency and in-flight byte limits, plus metrics for GET counts, bytes and retries.
+- Native vectored reads are enabled by default; sequential read policies are unchanged. Set `fs.oci.vectored.read.enabled=false` to restore Hadoop's positioned-read fallback.
+
+### Changed
+
+- Made stream-read retry delays and jitter configurable, with opt-in exponential backoff.
+- Added opt-in capped request backoff and retries for SDK open-circuit rejections; existing retry policies remain the default.
+
 ## 3.4.1.0.0.5 - 2026-06-22
 ### Changed
 - Updated OCI Java SDK from `3.77.0` to `3.86.2` to pick up the IdleConnectionMonitor fix.

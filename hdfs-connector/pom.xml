@@ -1,6 +1,6 @@
 <!--
 
-    Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+    Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
     This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
     or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
 
@@ -12,7 +12,7 @@
   <parent>
     <groupId>com.oracle.oci.sdk</groupId>
     <artifactId>oci-hdfs</artifactId>
-    <version>3.4.1.0.0.5</version>
+    <version>3.4.1.0.0.6</version>
     <relativePath>../pom.xml</relativePath>
   </parent>
 
@@ -22,6 +22,7 @@
 
   <properties>
     <powermock.version>1.7.4</powermock.version>
+    <apache.parquet.canary.version>1.14.4</apache.parquet.canary.version>
   </properties>
 
   <profiles>
@@ -205,6 +206,38 @@
 
   <dependencies>
     <!-- Test dependencies -->
+    <dependency>
+      <groupId>org.apache.parquet</groupId>
+      <artifactId>parquet-hadoop</artifactId>
+      <version>${apache.parquet.canary.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-mapreduce-client-core</artifactId>
+      <version>${hadoop.version}</version>
+      <scope>test</scope>
+      <exclusions>
+        <!-- The Parquet canary only needs MapReduce's reader API. Keep its YARN/HDFS
+             clients and legacy Jersey 1 graph off the OCI SDK/Jersey 2 test runtime. -->
+        <exclusion>
+          <groupId>org.apache.hadoop</groupId>
+          <artifactId>hadoop-yarn-client</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.apache.hadoop</groupId>
+          <artifactId>hadoop-yarn-common</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.apache.hadoop</groupId>
+          <artifactId>hadoop-hdfs-client</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.fasterxml.jackson.core</groupId>
+          <artifactId>jackson-databind</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
     <dependency>
       <groupId>junit</groupId>
       <artifactId>junit</artifactId>

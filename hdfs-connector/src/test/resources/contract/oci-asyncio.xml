@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+    This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+    or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+
+-->
+<configuration>
+  <property><name>fs.oci.io.vectored.async.enabled</name><value>true</value></property>
+  <property><name>fs.oci.io.read.ahead</name><value>false</value></property>
+  <property><name>fs.oci.io.read.inmemory</name><value>false</value></property>
+  <property><name>fs.oci.io.vectored.async.io.threads</name><value>2</value></property>
+  <property><name>fs.oci.vectored.active.range.reads</name><value>4</value></property>
+  <property><name>fs.oci.io.vectored.max.concurrency</name><value>4</value></property>
+  <property><name>fs.oci.io.vectored.queue.capacity</name><value>64</value></property>
+  <property><name>fs.oci.io.vectored.max.inflight.bytes</name><value>268435456</value></property>
+</configuration>

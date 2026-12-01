@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -11,6 +11,8 @@ import com.google.common.cache.RemovalListener;
 import com.oracle.bmc.hdfs.BmcProperties;
 import com.oracle.bmc.hdfs.monitoring.OCIMetricKeys;
 import com.oracle.bmc.hdfs.monitoring.RetryMetricsCollector;
+import com.oracle.bmc.hdfs.monitoring.StatsMonitorInputStream;
+import com.oracle.bmc.hdfs.monitoring.OCIMonitorPluginHandler;
 import com.oracle.bmc.model.Range;
 import com.oracle.bmc.objectstorage.ObjectStorage;
 import com.oracle.bmc.objectstorage.requests.GetObjectRequest;
@@ -45,6 +47,11 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.anyDouble;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.isNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.notNull;
 
 public class BmcReadAheadFSInputStreamTest {
     @Mock private ObjectStorage objectStorage;
@@ -62,12 +69,14 @@ public class BmcReadAheadFSInputStreamTest {
 
     @Mock private BmcPropertyAccessor mockPropAccessor;
     @Mock private BmcPropertyAccessor.Accessor<Long> mockLongAccessor;
+    @Mock private BmcPropertyAccessor.Accessor<Boolean> mockBooleanAccessor;
     @Before
     public void setUp() {
         MockitoAnnotations.initMocks(this);
         Mockito.when(mockLongAccessor.get(Mockito.eq(BmcProperties.RETRY_TIMEOUT_IN_SECONDS))).thenReturn(30L);
         Mockito.when(mockLongAccessor.get(Mockito.eq(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS))).thenReturn(0L);
         Mockito.when(mockPropAccessor.asLong()).thenReturn(mockLongAccessor);
+        Mockito.when(mockPropAccessor.asBoolean()).thenReturn(mockBooleanAccessor);
     }
 
     @Before
@@ -107,6 +116,75 @@ public class BmcReadAheadFSInputStreamTest {
             assertEquals(contents.getBytes()[readIndex++], underTest.read());
         }
         assertEquals(-1, underTest.read());
+    }
+
+    @Test
+    public void testReadAheadRangeGetEmitsRangeGetMetric() throws IOException {
+        String contents = "1234567890";
+        Supplier<GetObjectRequest.Builder> requestBuilder = () -> GetObjectRequest.builder().objectName("testObject");
+        when(status.getLen()).thenReturn((long) contents.length());
+        when(objectStorage.getObject(any(GetObjectRequest.class))).thenAnswer(invocation -> {
+            GetObjectRequest request = (GetObjectRequest) invocation.getArguments()[0];
+            Range range = request.getRange();
+            return GetObjectResponse.builder().inputStream(new ByteArrayInputStream(
+                    contents.substring(range.getStartByte().intValue(), range.getEndByte().intValue()).getBytes()))
+                    .build();
+        });
+
+        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, mockPropAccessor);
+        BmcReadAheadFSInputStream stream = new BmcReadAheadFSInputStream(
+                objectStorage, status, requestBuilder, 0, statistics, 10, parquetCache, collector,
+                firstReadOptimizationForTTFBEnabled, parquetCacheEnabled);
+        OCIMonitorPluginHandler monitorPluginHandler = mock(OCIMonitorPluginHandler.class);
+        when(monitorPluginHandler.isEnabled()).thenReturn(true);
+        StatsMonitorInputStream monitoredStream =
+                new StatsMonitorInputStream(stream, monitorPluginHandler, collector);
+        stream.setRangeGetMetricsListener(monitoredStream);
+
+        assertEquals('1', stream.read());
+
+        verify(monitorPluginHandler).recordStats(
+                eq(OCIMetricKeys.RANGE_GET),
+                anyDouble(),
+                anyDouble(),
+                isNull(Exception.class),
+                eq((double) contents.length()),
+                eq(0),
+                eq(0),
+                eq(0));
+    }
+
+    @Test
+    public void testReadAheadFailedRangeGetEmitsRangeGetMetric() throws IOException {
+        Supplier<GetObjectRequest.Builder> requestBuilder = () -> GetObjectRequest.builder().objectName("testObject");
+        InputStream failedInputStream = mock(InputStream.class);
+        when(status.getLen()).thenReturn(10L);
+        when(objectStorage.getObject(any(GetObjectRequest.class)))
+                .thenReturn(GetObjectResponse.builder().inputStream(failedInputStream).build());
+        Mockito.doThrow(new IOException("range read failed"))
+                .when(failedInputStream).read(Mockito.any(byte[].class), Mockito.anyInt(), Mockito.anyInt());
+
+        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, mockPropAccessor);
+        BmcReadAheadFSInputStream stream = new BmcReadAheadFSInputStream(
+                objectStorage, status, requestBuilder, 0, statistics, 10, parquetCache, collector,
+                firstReadOptimizationForTTFBEnabled, parquetCacheEnabled);
+        OCIMonitorPluginHandler monitorPluginHandler = mock(OCIMonitorPluginHandler.class);
+        when(monitorPluginHandler.isEnabled()).thenReturn(true);
+        StatsMonitorInputStream monitoredStream =
+                new StatsMonitorInputStream(stream, monitorPluginHandler, collector);
+        stream.setRangeGetMetricsListener(monitoredStream);
+
+        assertThrows(IOException.class, stream::read);
+
+        verify(monitorPluginHandler).recordStats(
+                eq(OCIMetricKeys.RANGE_GET),
+                anyDouble(),
+                anyDouble(),
+                notNull(Exception.class),
+                eq(0.0d),
+                eq(0),
+                eq(0),
+                eq(0));
     }
 
 

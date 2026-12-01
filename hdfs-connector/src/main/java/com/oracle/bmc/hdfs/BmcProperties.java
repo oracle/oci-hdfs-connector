@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -189,9 +189,24 @@ public enum BmcProperties {
     /**
      * (int, optional) The maximum number of retries if data reading fails. See
      * {@link BmcConstants#READ_MAX_RETRIES_KEY}
-     * default 10, retry once if the initial read attempt failed.
+     * Default 10 retries after the initial attempt; 0 disables retries, -1 removes the count limit.
      */
     READ_MAX_RETRIES(READ_MAX_RETRIES_KEY, 10),
+
+    /** (boolean, optional) Opt into exponential outer stream-read backoff. Default false. Not SDK request retries. */
+    READ_RETRY_BACKOFF_ENABLED(READ_RETRY_BACKOFF_ENABLED_KEY, false),
+    /** (long, optional) Fixed delay, or first base delay in backoff mode, in milliseconds. Positive; default 3000. */
+    READ_RETRY_DELAY_MILLIS(READ_RETRY_DELAY_MILLIS_KEY, 3000L),
+    /**
+     * (long, optional) Maximum base delay in milliseconds before jitter. Must be at least the initial delay.
+     * Ignored unless read backoff is enabled. Default 30000. Not a total read deadline.
+     */
+    READ_RETRY_MAX_DELAY_MILLIS(READ_RETRY_MAX_DELAY_MILLIS_KEY, 30000L),
+    /**
+     * (long, optional) Additive outer stream-read jitter in milliseconds. Default 200; 0 disables jitter.
+     * Must be non-negative and no greater than READ_RETRY_DELAY_MILLIS. Applied after the base-delay cap.
+     */
+    READ_RETRY_JITTER_MILLIS(READ_RETRY_JITTER_MILLIS_KEY, 200L),
 
     /**
      * (int, optional) The maximum number of retries if data writing fails. See
@@ -260,18 +275,30 @@ public enum BmcProperties {
     /**
      * (long, optional) The jitter on top of a delay for retryable service errors. Negative value or 0 means jitter is
      * disabled. When enabled, the jitter is a randomly selected value in the range (-RETRY_JITTER_IN_MILLIS,
-     * RETRY_JITTER_IN_MILLIS - 1) milliseconds.
-     * This value is ignored if {@link BmcProperties#OBJECT_STORE_CLIENT_CLASS} is specified. See
+     * RETRY_JITTER_IN_MILLIS - 1) milliseconds. Capped mode uses uniform jitter in [-J, J), clamped
+     * to [0, cap]. Legacy per-request metrics collectors retain their historical no-jitter behavior.
+     * Client-level configuration of this value is ignored if {@link BmcProperties#OBJECT_STORE_CLIENT_CLASS} is specified. See
      * {@link BmcConstants#RETRY_JITTER_IN_MILLIS_KEY} for config key name. Default is 200 milliseconds.
      */
     RETRY_JITTER_IN_MILLIS(RETRY_JITTER_IN_MILLIS_KEY, 200L),
     /**
      * (long, optional) The max sleep for delays in between retries for retryable service errors.
-     * If the exponential delay crosses this threshold, then the delay time is reset to initial delay. This value is
+     * If the exponential delay crosses this threshold, then the delay time is reset to initial delay.
+     * With RETRY_BACKOFF_CAPPED enabled this is a cap instead; non-positive thresholds use the retry timeout.
+     * Client-level configuration of this value is
      * ignored if {@link BmcProperties#OBJECT_STORE_CLIENT_CLASS} is specified. See
      * {@link BmcConstants#RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS_KEY} for config key name. Default is 16.
      */
     RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS(RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS_KEY, 16L),
+
+    /** (boolean, optional) Opt into capped request backoff with a one-second base delay and configurable jitter. Default false. */
+    RETRY_BACKOFF_CAPPED(RETRY_BACKOFF_CAPPED_KEY, false),
+
+    /**
+     * (boolean, optional) Also retry SDK open-circuit rejections within the existing request retry budget.
+     * Default false retains the previous SDK retry condition. Does not disable or reset the circuit breaker.
+     */
+    RETRY_CIRCUIT_BREAKER_OPEN_ENABLED(RETRY_CIRCUIT_BREAKER_OPEN_ENABLED_KEY, false),
 
     /**
      * (boolean, optional) Flag to enable object metadata caching. See
@@ -364,6 +391,31 @@ public enum BmcProperties {
      */
     NUM_READ_AHEAD_THREADS(NUM_READ_AHEAD_THREADS_KEY, 16),
 
+    /**
+     * (int, optional) Maximum concurrent async vectored range GETs per datastore.
+     * Used only by the async transport. Default is 4.
+     */
+    VECTORED_READ_MAX_CONCURRENCY(VECTORED_READ_MAX_CONCURRENCY_KEY, 4),
+
+    /**
+     * (int, optional) Maximum async vectored range GETs waiting for datastore admission.
+     * Used only by the async transport. Default is 64.
+     */
+    VECTORED_READ_QUEUE_CAPACITY(VECTORED_READ_QUEUE_CAPACITY_KEY, 64),
+
+    /**
+     * (long, optional) Maximum aggregate bytes reserved by active async vectored range GETs
+     * per datastore. Used only by the async transport. Default is 256 MiB; zero disables
+     * the byte limit. A request larger than a nonzero budget is rejected before any buffer
+     * or Range GET is created.
+     */
+    VECTORED_READ_MAX_INFLIGHT_BYTES(VECTORED_READ_MAX_INFLIGHT_BYTES_KEY, 256L * 1024 * 1024),
+
+    /** (boolean, optional) Enables the direct-stream Netty async vectored GET transport. */
+    VECTORED_READ_ASYNC_ENABLED(VECTORED_READ_ASYNC_ENABLED_KEY, false),
+
+    /** (int, optional) Number of Netty event-loop threads for async vectored range GETs. */
+    VECTORED_READ_ASYNC_IO_THREADS(VECTORED_READ_ASYNC_IO_THREADS_KEY, 2),
 
     /**
      * (long,optional) Timeout for the I/O threads created to make operations to the Object Storage service.
@@ -740,7 +792,64 @@ public enum BmcProperties {
      * byte time, in case of read ahead input streams. Default will be set to false.
      * See {@link BmcConstants#OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB_KEY} for the configuration key name.
      */
-    OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB(OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB_KEY, false);
+    OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB(OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB_KEY, false),
+
+    // Vectored Read Configuration Properties
+
+    /**
+     * (boolean, optional) Enable native vectored reads for built-in input streams.
+     * Set false to restore Hadoop's positioned-read fallback in every built-in read mode.
+     * Custom input stream classes retain control of their own capabilities. Default is true.
+     * See {@link BmcConstants#VECTORED_READ_ENABLED_KEY}.
+     */
+    VECTORED_READ_ENABLED(VECTORED_READ_ENABLED_KEY, true),
+
+    /**
+     * (int, optional) Minimum gap between ranges to avoid merging (in bytes).
+     * Ranges closer than this value will be merged into a single GET request.
+     * This reduces the number of HTTP requests at the cost of reading some gap bytes.
+     * See {@link BmcConstants#VECTORED_READ_MIN_SEEK_SIZE_KEY} for config key name.
+     * Default is 131072 (128KB).
+     */
+    VECTORED_READ_MIN_SEEK_SIZE(VECTORED_READ_MIN_SEEK_SIZE_KEY, 128 * 1024),
+
+    /**
+     * (int, optional) Maximum size of a merged range (in bytes).
+     * Merged ranges will not exceed this size to prevent excessive memory usage.
+     * See {@link BmcConstants#VECTORED_READ_MAX_MERGED_SIZE_KEY} for config key name.
+     * Default is 2097152 (2MB).
+     */
+    VECTORED_READ_MAX_MERGED_SIZE(VECTORED_READ_MAX_MERGED_SIZE_KEY, 2 * 1024 * 1024),
+
+    /**
+     * (int, optional) Maximum concurrent range reads per vectored read operation.
+     * Higher values increase parallelism but consume more threads from the read-ahead pool.
+     * See {@link BmcConstants#VECTORED_READ_ACTIVE_RANGE_READS_KEY} for config key name.
+     * Default is 4.
+     */
+    VECTORED_READ_ACTIVE_RANGE_READS(VECTORED_READ_ACTIVE_RANGE_READS_KEY, 4),
+
+    /**
+     * (int, optional) Maximum logical ranges accepted by one vectored-read call.
+     * Requests over this limit fail before allocating buffers or scheduling work.
+     * Default is 1024.
+     */
+    VECTORED_READ_MAX_RANGES(VECTORED_READ_MAX_RANGES_KEY, 1024),
+
+    /**
+     * (long, optional) Maximum sum of requested range lengths in one vectored-read call.
+     * Requests over this limit fail before allocating buffers or scheduling work.
+     * Default is 1073741824 (1 GiB).
+     */
+    VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES(
+            VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES_KEY, 1024L * 1024 * 1024),
+
+    /**
+     * (int, optional) Maximum physical Object Storage range reads planned after coalescing.
+     * Requests over this limit fail before allocating buffers or scheduling work.
+     * Default is 1024.
+     */
+    VECTORED_READ_MAX_PHYSICAL_READS(VECTORED_READ_MAX_PHYSICAL_READS_KEY, 1024);
 
     @Getter private final String propertyName;
     @Getter private final Object defaultValue;

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -7,6 +7,7 @@ package com.oracle.bmc.hdfs.contract.deprecated;
 
 import com.oracle.bmc.hdfs.BmcConstants;
 import com.oracle.bmc.hdfs.GlobalConfigHolder;
+import com.oracle.bmc.hdfs.contract.BmcContract;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.contract.AbstractBondedFSContract;
 import org.junit.Assume;
@@ -35,6 +36,8 @@ public class DeprecatedBmcContract extends AbstractBondedFSContract {
         if (GlobalConfigHolder.getConf() != null) {
             return;
         }
+
+        BmcContract.prepareCredentials();
 
         ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
         if (classLoader == null) {

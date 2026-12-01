@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+ * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+ * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+ */
 package com.oracle.bmc.hdfs.monitoring;
 
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -100,6 +105,37 @@ public class OCIMonitorPluginHandler {
                 key, elapsedTime, e, deletedCount, failedCount,
                 bucketName, retryAttempts, retry503Count, retry429Count);
         handoff(metric);
+    }
+
+    public void recordVectoredReadStats(
+            double elapsedTime,
+            long operations,
+            long rangesRequested,
+            long rangesMerged,
+            long bytesDiscarded,
+            long changeDetectionViolations,
+            long exceptions) {
+        if (!enabled || operations == 0) {
+            return;
+        }
+
+        handoff(new OCIMetricWithVectoredReadCounts(
+                OCIMetricKeys.VECTORED_READ,
+                elapsedTime,
+                bucketName,
+                operations,
+                rangesRequested,
+                rangesMerged,
+                bytesDiscarded,
+                changeDetectionViolations,
+                exceptions));
+    }
+
+    /** Records a value with explicit aggregation instead of treating it as elapsed time. */
+    public void recordValue(String key, long value, OCIMetricWithValue.Aggregation aggregation) {
+        if (enabled) {
+            handoff(new OCIMetricWithValue(key, value, aggregation, bucketName));
+        }
     }
 
     private void handoff(OCIMetric metric) {

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -15,6 +15,8 @@ import com.google.common.cache.RemovalNotification;
 import com.oracle.bmc.hdfs.monitoring.RetryMetricsCollector;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.fs.FSInputStream;
+import org.apache.hadoop.fs.CanUnbuffer;
+import org.apache.hadoop.fs.StreamCapabilities;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem.Statistics;
 
@@ -33,13 +35,15 @@ import static com.oracle.bmc.hdfs.BmcConstants.FIRST_READ_WINDOW_SIZE;
  * files.
  */
 @Slf4j
-public class BmcReadAheadFSInputStream extends BmcFSInputStream {
+public class BmcReadAheadFSInputStream extends BmcFSInputStream
+        implements CanUnbuffer, StreamCapabilities {
     private byte[] data;
     private long dataPos = -1;
     private int dataMax = 0;
     private int dataCurOffset = 0;
     private final int ociReadAheadBlockSize;
     private final Cache<String, ParquetFooterInfo> parquetCache;
+    private final boolean ownsParquetCache;
 
     // If first read optimization for ttfb is enabled, then 1MB is read as the first chunk in order to get as
     // accurate time-to-first-byte metric as possible. This feature is disabled by default.
@@ -63,6 +67,7 @@ public class BmcReadAheadFSInputStream extends BmcFSInputStream {
         this.ociReadAheadBlockSize = ociReadAheadBlockSize;
         LOG.info("ReadAhead block size is " + ociReadAheadBlockSize);
         this.parquetCache = parquetCache;
+        this.ownsParquetCache = false;
         this.firstReadOptimizationForTTFBEnabled = firstReadOptimizationForTTFBEnabled;
         this.parquetCacheEnabled = parquetCacheEnabled;
     }
@@ -82,6 +87,7 @@ public class BmcReadAheadFSInputStream extends BmcFSInputStream {
         this.ociReadAheadBlockSize = ociReadAheadBlockSize;
         LOG.info("ReadAhead block size is " + ociReadAheadBlockSize);
         this.parquetCache = configureParquetCache(parquetCacheString);
+        this.ownsParquetCache = true;
         this.firstReadOptimizationForTTFBEnabled = firstReadOptimizationForTTFBEnabled;
         this.parquetCacheEnabled = parquetCacheEnabled;
     }
@@ -172,6 +178,20 @@ public class BmcReadAheadFSInputStream extends BmcFSInputStream {
         LOG.debug("{}: Closing", this);
         super.close();
         clearBuffer();
+        clearOwnedParquetCache();
+    }
+
+    @Override
+    public void unbuffer() {
+        super.unbuffer();
+        clearBuffer();
+        clearOwnedParquetCache();
+    }
+
+    private void clearOwnedParquetCache() {
+        if (ownsParquetCache) {
+            parquetCache.invalidateAll();
+        }
     }
 
     /**

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -10,7 +10,11 @@ import java.util.function.Supplier;
 
 import com.oracle.bmc.hdfs.BmcProperties;
 import com.oracle.bmc.hdfs.monitoring.OCIMetricKeys;
+import com.oracle.bmc.hdfs.monitoring.OCIMetric;
+import com.oracle.bmc.hdfs.monitoring.OCIMonitorConsumerPlugin;
+import com.oracle.bmc.hdfs.monitoring.OCIMonitorPluginHandler;
 import com.oracle.bmc.hdfs.monitoring.RetryMetricsCollector;
+import com.oracle.bmc.hdfs.monitoring.StatsMonitorInputStream;
 import com.oracle.bmc.model.Range;
 import com.oracle.bmc.objectstorage.ObjectStorage;
 import com.oracle.bmc.objectstorage.requests.GetObjectRequest;
@@ -32,8 +36,12 @@ import org.mockito.stubbing.Stubber;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
@@ -52,12 +60,14 @@ public class BmcDirectFSInputStreamTest {
 
     @Mock private BmcPropertyAccessor mockPropAccessor;
     @Mock private BmcPropertyAccessor.Accessor<Long> mockLongAccessor;
+    @Mock private BmcPropertyAccessor.Accessor<Boolean> mockBooleanAccessor;
 
     @Before
     public void setUp() {
         when(mockLongAccessor.get(eq(BmcProperties.RETRY_TIMEOUT_IN_SECONDS))).thenReturn(30L);
         when(mockLongAccessor.get(eq(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS))).thenReturn(0L);
         when(mockPropAccessor.asLong()).thenReturn(mockLongAccessor);
+        when(mockPropAccessor.asBoolean()).thenReturn(mockBooleanAccessor);
     }
 
     private static final Supplier<GetObjectRequest.Builder> getObjectRequestBuilderSupplier =
@@ -89,6 +99,164 @@ public class BmcDirectFSInputStreamTest {
         verify(objectStorage, times(1)).getObject(any(GetObjectRequest.class));
         // InputStream#read should be invoked READ_COUNT number of times
         verify(inputStream, times(READ_COUNT)).read();
+    }
+
+    @Test
+    public void directRangeGetEmitsRangeGetMetricWhenStreamCloses() throws IOException {
+        when(fileStatus.getLen()).thenReturn(10L);
+        when(inputStream.read()).thenReturn(7);
+        when(objectStorage.getObject(any(GetObjectRequest.class))).thenReturn(GetObjectResponse.builder()
+                .inputStream(inputStream)
+                .contentRange(new Range(4L, null))
+                .build());
+
+        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, mockPropAccessor);
+        BmcDirectFSInputStream directStream = new BmcDirectFSInputStream(
+                objectStorage, fileStatus, getObjectRequestBuilderSupplier, 0, statistics, collector);
+        OCIMonitorPluginHandler monitorPluginHandler = mock(OCIMonitorPluginHandler.class);
+        when(monitorPluginHandler.isEnabled()).thenReturn(true);
+        StatsMonitorInputStream monitoredStream =
+                new StatsMonitorInputStream(directStream, monitorPluginHandler, collector);
+        directStream.setRangeGetMetricsListener(monitoredStream);
+
+        monitoredStream.seek(4L);
+        assertEquals(7, monitoredStream.read());
+        monitoredStream.close();
+
+        verify(monitorPluginHandler).recordStats(
+                eq(OCIMetricKeys.RANGE_GET),
+                anyDouble(),
+                anyDouble(),
+                isNull(Exception.class),
+                eq(1.0d),
+                eq(0),
+                eq(0),
+                eq(0));
+    }
+
+    @Test
+    public void directFailedRangeGetEmitsRangeGetMetric() throws IOException {
+        when(fileStatus.getLen()).thenReturn(10L);
+        Mockito.doThrow(new IOException("range read failed")).when(inputStream).read();
+        when(objectStorage.getObject(any(GetObjectRequest.class))).thenReturn(GetObjectResponse.builder()
+                .inputStream(inputStream)
+                .contentRange(new Range(4L, null))
+                .build());
+
+        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, mockPropAccessor);
+        BmcDirectFSInputStream directStream = new BmcDirectFSInputStream(
+                objectStorage, fileStatus, getObjectRequestBuilderSupplier, 0, statistics, collector);
+        OCIMonitorPluginHandler monitorPluginHandler = mock(OCIMonitorPluginHandler.class);
+        when(monitorPluginHandler.isEnabled()).thenReturn(true);
+        StatsMonitorInputStream monitoredStream =
+                new StatsMonitorInputStream(directStream, monitorPluginHandler, collector);
+        directStream.setRangeGetMetricsListener(monitoredStream);
+
+        monitoredStream.seek(4L);
+        assertThrows(IOException.class, monitoredStream::read);
+        monitoredStream.close();
+
+        verify(monitorPluginHandler).recordStats(
+                eq(OCIMetricKeys.RANGE_GET),
+                anyDouble(),
+                anyDouble(),
+                notNull(Exception.class),
+                eq(0.0d),
+                eq(0),
+                eq(0),
+                eq(0));
+    }
+
+    @Test
+    public void fullMonitoringQueueDoesNotFailRangeEofOrClose() throws Exception {
+        withFullMonitoringQueue(handler -> {
+            when(fileStatus.getLen()).thenReturn(10L);
+            for (int mode = 0; mode < 3; mode++) {
+                when(objectStorage.getObject(any(GetObjectRequest.class)))
+                        .thenReturn(GetObjectResponse.builder()
+                                .inputStream(new java.io.ByteArrayInputStream(new byte[] {7}))
+                                .contentRange(new Range(4L, null)).build());
+                RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, mockPropAccessor);
+                try (BmcDirectFSInputStream direct = new BmcDirectFSInputStream(
+                        objectStorage, fileStatus, getObjectRequestBuilderSupplier, 0, statistics, collector)) {
+                    direct.setRangeGetMetricsListener(new StatsMonitorInputStream(direct, handler, collector));
+                    direct.seek(4);
+                    if (mode == 1) {
+                        byte[] bytes = new byte[1];
+                        assertEquals(1, direct.read(bytes, 0, 1));
+                        assertEquals(7, bytes[0]);
+                        assertEquals(-1, direct.read(bytes, 0, 1));
+                    } else {
+                        assertEquals(7, direct.read());
+                        if (mode == 0) {
+                            assertEquals(-1, direct.read());
+                        }
+                    }
+                }
+                assertEquals(1, handler.getExecutorService().getQueue().size());
+            }
+            verify(objectStorage, times(3)).getObject(any(GetObjectRequest.class));
+        });
+    }
+
+    @Test
+    public void fullMonitoringQueueDoesNotMaskRangeReadFailure() throws Exception {
+        withFullMonitoringQueue(handler -> {
+            when(fileStatus.getLen()).thenReturn(10L);
+            IOException original = new IOException("original range read failure");
+            doThrow(original).when(inputStream).read();
+            when(objectStorage.getObject(any(GetObjectRequest.class))).thenReturn(GetObjectResponse.builder()
+                    .inputStream(inputStream).contentRange(new Range(4L, null)).build());
+            RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, mockPropAccessor);
+            try (BmcDirectFSInputStream direct = new BmcDirectFSInputStream(
+                    objectStorage, fileStatus, getObjectRequestBuilderSupplier, 0, statistics, collector)) {
+                direct.setRangeGetMetricsListener(new StatsMonitorInputStream(direct, handler, collector));
+                direct.seek(4);
+                assertSame(original, assertThrows(IOException.class, direct::read));
+            }
+        });
+    }
+
+    private void withFullMonitoringQueue(MonitoringQueueTest test) throws Exception {
+        CountDownLatch consuming = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        OCIMonitorPluginHandler handler = new OCIMonitorPluginHandler();
+        handler.setEnabled(true);
+        handler.setBucketName("test-bucket");
+        handler.setMaxBacklogBeforeDrop(1);
+        handler.setListOfPlugins(Collections.singletonList(new OCIMonitorConsumerPlugin(
+                mockPropAccessor, "test-bucket", "test-group", "test-namespace") {
+            @Override
+            public void accept(OCIMetric metric) {
+                consuming.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            @Override
+            public void shutdown() {}
+        }));
+        handler.init();
+        try {
+            handler.recordStats("BLOCKED", 0, null, 0, 0, 0);
+            assertTrue(consuming.await(5, TimeUnit.SECONDS));
+            handler.recordStats("QUEUED", 0, null, 0, 0, 0);
+            assertThrows(RejectedExecutionException.class,
+                    () -> handler.recordStats("REJECTED", 0, null, 0, 0, 0));
+            test.run(handler);
+        } finally {
+            release.countDown();
+            handler.setAwaitingShutdown(true);
+            handler.getExecutorService().shutdownNow();
+            assertTrue(handler.getExecutorService().awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private interface MonitoringQueueTest {
+        void run(OCIMonitorPluginHandler handler) throws Exception;
     }
 
     @Test

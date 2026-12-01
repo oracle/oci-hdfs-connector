@@ -1,7 +1,12 @@
+/**
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+ * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+ * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+ */
 package com.oracle.bmc.hdfs.monitoring;
 
-import com.oracle.bmc.hdfs.BmcProperties;
 import com.oracle.bmc.hdfs.store.BmcPropertyAccessor;
+import com.oracle.bmc.hdfs.retrier.ObjectStorageRetryConfiguration;
 import com.oracle.bmc.hdfs.waiter.ResettingExponentialBackoffStrategy;
 import com.oracle.bmc.model.BmcException;
 import com.oracle.bmc.retrier.*;
@@ -14,6 +19,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -31,7 +37,7 @@ public class RetryMetricsCollector implements AutoCloseable {
 
     private volatile boolean isClosed = false;
     private final String operation;
-    private final List<Integer> retriedStatusCodes = new ArrayList<>();
+    private final List<Integer> retriedStatusCodes = Collections.synchronizedList(new ArrayList<>());
 
     /**
      * Constructs the RetryMetricsCollector with a custom RetryConfiguration and operation name.
@@ -58,21 +64,7 @@ public class RetryMetricsCollector implements AutoCloseable {
      * @param propertyAccessor  Property accessor for fetching retry configs
      */
     public RetryMetricsCollector(String operation, BmcPropertyAccessor propertyAccessor) {
-        this.operation = operation;
-        Validate.notNull(propertyAccessor, "propertyAccessor must not be null");
-
-        long timeoutSeconds = propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_IN_SECONDS);
-        long resetThresholdSeconds = propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS);
-
-        DelayStrategy delayStrategy = (resetThresholdSeconds <= 0)
-                ? new ExponentialBackoffDelayStrategy(Duration.ofSeconds(timeoutSeconds).toMillis())
-                : new ResettingExponentialBackoffStrategy(resetThresholdSeconds);
-
-        this.retryConfiguration = RetryConfiguration.builder()
-                .terminationStrategy(MaxTimeTerminationStrategy.ofSeconds(timeoutSeconds))
-                .delayStrategy(delayStrategy)
-                .retryCondition(new MetricsDelegatingRetryCondition(RetryConfiguration.SDK_DEFAULT_RETRY_CONFIGURATION.getRetryCondition()))
-                .build();
+        this(ObjectStorageRetryConfiguration.forRequests(propertyAccessor), operation);
     }
 
     /**
@@ -136,6 +128,17 @@ public class RetryMetricsCollector implements AutoCloseable {
 
     public int getRetry429Count() {
         return retry429Count.get();
+    }
+
+    /** Records one retry performed by the connector's nonblocking vectored transport. */
+    public void recordAsyncRetry(int statusCode) {
+        attemptCount.incrementAndGet();
+        retriedStatusCodes.add(statusCode);
+        if (statusCode == 503) {
+            retry503Count.incrementAndGet();
+        } else if (statusCode == 429) {
+            retry429Count.incrementAndGet();
+        }
     }
 
     @Override

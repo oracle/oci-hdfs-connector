@@ -1,0 +1,45 @@
+<!--
+
+    Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+    This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+    or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+
+-->
+<configuration>
+  <property>
+    <name>fs.oci.vectored.read.enabled</name>
+    <value>true</value>
+    <description>Exercise native vectored reads regardless of the environment rollback setting</description>
+  </property>
+  <!-- Vectored Read Configuration -->
+  <property>
+    <name>fs.oci.vectored.read.min.seek.size</name>
+    <value>131072</value>
+    <description>Minimum gap between ranges to avoid merging (128 KB)</description>
+  </property>
+  <property>
+    <name>fs.oci.vectored.read.max.merged.size</name>
+    <value>2097152</value>
+    <description>Maximum merged range size (2 MB)</description>
+  </property>
+  <property>
+    <name>fs.oci.vectored.active.range.reads</name>
+    <value>4</value>
+    <description>Maximum concurrent range reads per stream</description>
+  </property>
+  <property>
+    <name>fs.oci.vectored.read.max.ranges</name>
+    <value>1024</value>
+    <description>Maximum logical ranges accepted in one vectored-read call</description>
+  </property>
+  <property>
+    <name>fs.oci.vectored.read.max.total.requested.bytes</name>
+    <value>1073741824</value>
+    <description>Maximum aggregate requested bytes accepted in one vectored-read call (1 GiB)</description>
+  </property>
+  <property>
+    <name>fs.oci.vectored.read.max.physical.reads</name>
+    <value>1024</value>
+    <description>Maximum physical Object Storage range reads planned after coalescing</description>
+  </property>
+</configuration>

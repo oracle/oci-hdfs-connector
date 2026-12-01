@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2022, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -12,6 +12,8 @@ import com.oracle.bmc.objectstorage.requests.GetObjectRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.fs.FSInputStream;
+import org.apache.hadoop.fs.CanUnbuffer;
+import org.apache.hadoop.fs.StreamCapabilities;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 
@@ -33,7 +35,8 @@ import static com.oracle.bmc.hdfs.BmcConstants.FIRST_READ_WINDOW_SIZE;
  * is limited making it suitable for all files.
  */
 @Slf4j
-public class BmcParallelReadAheadFSInputStream extends BmcFSInputStream {
+public class BmcParallelReadAheadFSInputStream extends BmcFSInputStream
+        implements CanUnbuffer, StreamCapabilities {
     private final NavigableMap<Long, CachedRead> cachedData;
     private final ExecutorService executor;
     private final int ociReadAheadBlockSize;
@@ -188,6 +191,16 @@ public class BmcParallelReadAheadFSInputStream extends BmcFSInputStream {
     public void close() throws IOException {
         LOG.debug("{}: Closing", this);
         super.close();
+        clearCachedReads();
+    }
+
+    @Override
+    public void unbuffer() {
+        super.unbuffer();
+        clearCachedReads();
+    }
+
+    private void clearCachedReads() {
         Iterator<Map.Entry<Long, CachedRead>> cachedEntries = cachedData.entrySet().iterator();
         while (cachedEntries.hasNext()) {
             CachedRead cachedRead = cachedEntries.next().getValue();
