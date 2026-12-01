@@ -1,7 +1,13 @@
+/**
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+ * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+ * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+ */
 package com.oracle.bmc.hdfs.monitoring;
 
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.oracle.bmc.hdfs.store.BmcPropertyAccessor;
+import com.oracle.bmc.monitoring.Monitoring;
 import com.oracle.bmc.monitoring.MonitoringClient;
 import com.oracle.bmc.monitoring.model.Datapoint;
 import com.oracle.bmc.monitoring.model.MetricDataDetails;
@@ -12,6 +18,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -31,7 +38,7 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
      */
     private final Queue<OCIMetric> metricsCache = new ConcurrentLinkedQueue<>();
     private final ScheduledExecutorService handOffES;
-    private final MonitoringClient monClient;
+    private final Monitoring monClient;
     private final String namespaceName;
     private final String rgName;
     private final String uniqueID;
@@ -47,6 +54,15 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
                             String monRGName, String monNamespacename, boolean bucketLevelStatsEnabled,
                             int emitThreadIntervalSeconds, long maxBacklogBeforeDrop, MonitoringClient mc,
                             String bucketName, BmcPropertyAccessor propertyAccessor, String ossNamespaceName) {
+        this(telemetryIngestionEndpoint, monCompartmentOCID, monGroupingClusterID, monRGName, monNamespacename,
+                bucketLevelStatsEnabled, emitThreadIntervalSeconds, maxBacklogBeforeDrop,
+                (Monitoring) mc, bucketName, propertyAccessor, ossNamespaceName);
+    }
+
+    OCIMonitorPlugin(String telemetryIngestionEndpoint, String monCompartmentOCID, String monGroupingClusterID,
+                     String monRGName, String monNamespacename, boolean bucketLevelStatsEnabled,
+                     int emitThreadIntervalSeconds, long maxBacklogBeforeDrop, Monitoring mc,
+                     String bucketName, BmcPropertyAccessor propertyAccessor, String ossNamespaceName) {
         super(propertyAccessor, bucketName, monGroupingClusterID, ossNamespaceName);
         this.compartmentID = monCompartmentOCID;
         this.uniqueID = monGroupingClusterID;
@@ -90,6 +106,9 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
                 } else {
                     bunchKey = m.getKey() + "_" + bucketName;
                 }
+                if (m instanceof OCIMetricWithValue) {
+                    bunchKey += "_VALUE_" + ((OCIMetricWithValue) m).getAggregation();
+                }
 
                 List<OCIMetric> metricsList = bunchedMetrics.get(bunchKey);
                 if (metricsList == null) {
@@ -103,6 +122,12 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
         }
 
         for (String key : bunchedMetrics.keySet()) {
+
+            List<OCIMetric> metricsList = bunchedMetrics.get(key);
+            if (metricsList.get(0) instanceof OCIMetricWithValue) {
+                emitValueMetrics(metricsList);
+                continue;
+            }
 
             long lastRecordedTime = 0l;
             int totalCount = 0;
@@ -120,8 +145,13 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
             int maxRetryCount = 0;
             int totalDeletedCount = 0;
             int totalFailedCount = 0;
+            long totalVectoredOperations = 0;
+            long totalVectoredRangesRequested = 0;
+            long totalVectoredRangesMerged = 0;
+            long totalVectoredBytesDiscarded = 0;
+            long totalVectoredChangeDetectionViolations = 0;
+            long totalVectoredExceptions = 0;
 
-            List<OCIMetric> metricsList = bunchedMetrics.get(key);
             String actualKey = null;
 
             int bunchedErrorStatusCode = 0;
@@ -153,6 +183,16 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
                     } else if (om instanceof OCIMetricWithBatchCounts) {
                         totalDeletedCount += ((OCIMetricWithBatchCounts) om).getDeletedCount();
                         totalFailedCount += ((OCIMetricWithBatchCounts) om).getFailedCount();
+                    } else if (om instanceof OCIMetricWithVectoredReadCounts) {
+                        OCIMetricWithVectoredReadCounts vectored =
+                                (OCIMetricWithVectoredReadCounts) om;
+                        totalVectoredOperations += vectored.getOperations();
+                        totalVectoredRangesRequested += vectored.getRangesRequested();
+                        totalVectoredRangesMerged += vectored.getRangesMerged();
+                        totalVectoredBytesDiscarded += vectored.getBytesDiscarded();
+                        totalVectoredChangeDetectionViolations +=
+                                vectored.getChangeDetectionViolations();
+                        totalVectoredExceptions += vectored.getExceptions();
                     }
 
                     if (retryCount > 0) {
@@ -230,6 +270,21 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
                     mdList.add(getMetricDataDetails(actualKey + "_OBJECTS_FAILED", totalFailedCount, lastRecordedTime));
                 }
 
+                if (OCIMetricKeys.VECTORED_READ.equals(actualKey)) {
+                    mdList.add(getMetricDataDetails(actualKey + "_OPERATIONS",
+                            totalVectoredOperations, lastRecordedTime));
+                    mdList.add(getMetricDataDetails(actualKey + "_RANGES_REQUESTED",
+                            totalVectoredRangesRequested, lastRecordedTime));
+                    mdList.add(getMetricDataDetails(actualKey + "_RANGES_MERGED",
+                            totalVectoredRangesMerged, lastRecordedTime));
+                    mdList.add(getMetricDataDetails(actualKey + "_BYTES_DISCARDED",
+                            totalVectoredBytesDiscarded, lastRecordedTime));
+                    mdList.add(getMetricDataDetails(actualKey + "_CHANGE_DETECTION_VIOLATIONS",
+                            totalVectoredChangeDetectionViolations, lastRecordedTime));
+                    mdList.add(getMetricDataDetails(actualKey + "_EXCEPTIONS",
+                            totalVectoredExceptions, lastRecordedTime));
+                }
+
                 // A metric group is defined by a unique combination of:
                 // - OCIMetricKey (e.g., HEAD, WRITE, DELETE, etc.)
                 // - target bucket
@@ -265,26 +320,53 @@ public class OCIMonitorPlugin extends OCIMonitorConsumerPlugin {
                     mdList.add(getMetricDataDetails(actualKey + "_MAX_RETRY_COUNT", maxRetryCount, lastRecordedTime));
                 }
 
-                PostMetricDataDetails postMetricDataDetails = PostMetricDataDetails.builder()
-                        .metricData(mdList).build();
+                postMetrics(mdList);
+            }
+        }
+    }
 
-                PostMetricDataRequest postMetricDataRequest = PostMetricDataRequest.builder()
-                        .postMetricDataDetails(postMetricDataDetails)
-                        .opcRequestId(UUID.randomUUID().toString())
-                        .build();
+    private void emitValueMetrics(List<OCIMetric> metrics) {
+        OCIMetricWithValue first = (OCIMetricWithValue) metrics.get(0);
+        long value = first.getValue();
+        long lastRecordedTime = first.getRecordedTime();
+        for (int i = 1; i < metrics.size(); i++) {
+            OCIMetricWithValue metric = (OCIMetricWithValue) metrics.get(i);
+            switch (first.getAggregation()) {
+                case SUM:
+                    value += metric.getValue();
+                    break;
+                case LATEST:
+                    if (metric.getRecordedTime() >= lastRecordedTime) {
+                        value = metric.getValue();
+                    }
+                    break;
+                case MAXIMUM:
+                    value = Math.max(value, metric.getValue());
+                    break;
+                default:
+                    throw new IllegalStateException("Unsupported metric aggregation");
+            }
+            lastRecordedTime = Math.max(lastRecordedTime, metric.getRecordedTime());
+        }
+        postMetrics(Collections.singletonList(
+                getMetricDataDetails(first.getKey(), value, lastRecordedTime)));
+    }
 
-                try {
-                    PostMetricDataResponse response = monClient.postMetricData(postMetricDataRequest);
-                    int statusCode = response.get__httpStatusCode__();
-                    if (statusCode == 429 || statusCode == 500) {
-                        LOG.warn("Received status code {} while emitting metrics", statusCode);
-                    }
-                } catch (Exception e) {
-                    LOG.error("Unable to emit metrics: {}", e.toString());
-                    if (LOG.isDebugEnabled()) {
-                        LOG.error("Metrics emit failed! ", e);
-                    }
-                }
+    private void postMetrics(List<MetricDataDetails> metrics) {
+        PostMetricDataRequest request = PostMetricDataRequest.builder()
+                .postMetricDataDetails(PostMetricDataDetails.builder().metricData(metrics).build())
+                .opcRequestId(UUID.randomUUID().toString())
+                .build();
+        try {
+            PostMetricDataResponse response = monClient.postMetricData(request);
+            int statusCode = response.get__httpStatusCode__();
+            if (statusCode == 429 || statusCode == 500) {
+                LOG.warn("Received status code {} while emitting metrics", statusCode);
+            }
+        } catch (Exception e) {
+            LOG.error("Unable to emit metrics: {}", e.toString());
+            if (LOG.isDebugEnabled()) {
+                LOG.error("Metrics emit failed! ", e);
             }
         }
     }

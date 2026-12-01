@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+ * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+ * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+ */
 package com.oracle.bmc.hdfs.monitoring;
 
 import com.oracle.bmc.hdfs.store.BmcPropertyAccessor;
@@ -416,6 +421,38 @@ public class OCIMonitorPluginTest {
         double expectedTotalBytes = bytesA + bytesB + bytesC;
         assertEquals("BYTES metric should be total (sum), not average",
                 expectedTotalBytes, bytesValue.get(), 0.01);
+
+        plugin.shutdown();
+    }
+
+    @Test
+    public void emitsAggregatedVectoredReadCounters() throws Exception {
+        MonitoringClient mc = PowerMockito.mock(MonitoringClient.class);
+        PowerMockito.doNothing().when(mc).setEndpoint(anyString());
+        PowerMockito.when(mc.postMetricData(any(PostMetricDataRequest.class)))
+                .thenReturn(PostMetricDataResponse.builder().opcRequestId("ok").build());
+
+        OCIMonitorPlugin plugin = newPlugin(mc, true);
+        plugin.accept(new OCIMetricWithVectoredReadCounts(
+                OCIMetricKeys.VECTORED_READ, 10.0, "bucketA",
+                1, 4, 2, 1024, 0, 1));
+        plugin.accept(new OCIMetricWithVectoredReadCounts(
+                OCIMetricKeys.VECTORED_READ, 20.0, "bucketA",
+                2, 6, 1, 2048, 1, 0));
+
+        runOnce(plugin);
+
+        ArgumentCaptor<PostMetricDataRequest> captor =
+                ArgumentCaptor.forClass(PostMetricDataRequest.class);
+        verify(mc, times(1)).postMetricData(captor.capture());
+        List<PostMetricDataRequest> requests = captor.getAllValues();
+        assertEquals(3.0, findMetricValue(requests, "_OPERATIONS").get(), 0.01);
+        assertEquals(10.0, findMetricValue(requests, "_RANGES_REQUESTED").get(), 0.01);
+        assertEquals(3.0, findMetricValue(requests, "_RANGES_MERGED").get(), 0.01);
+        assertEquals(3072.0, findMetricValue(requests, "_BYTES_DISCARDED").get(), 0.01);
+        assertEquals(1.0,
+                findMetricValue(requests, "_CHANGE_DETECTION_VIOLATIONS").get(), 0.01);
+        assertEquals(1.0, findMetricValue(requests, "_EXCEPTIONS").get(), 0.01);
 
         plugin.shutdown();
     }

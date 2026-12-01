@@ -1,25 +1,33 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
 package com.oracle.bmc.hdfs.store;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.oracle.bmc.hdfs.BmcProperties;
+import com.oracle.bmc.hdfs.monitoring.OCIMetricKeys;
 import com.oracle.bmc.hdfs.monitoring.RetryMetricsCollector;
+import com.oracle.bmc.hdfs.monitoring.RangeGetMetricsListener;
 import net.jodah.failsafe.Failsafe;
 import net.jodah.failsafe.RetryPolicy;
 import java.io.EOFException;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
 import com.oracle.bmc.hdfs.util.FSStreamUtils;
 import org.apache.hadoop.fs.FSExceptionMessages;
 import org.apache.hadoop.fs.FSInputStream;
+import org.apache.hadoop.fs.StreamCapabilities;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem.Statistics;
 
 import java.time.Duration;
+import java.time.temporal.ChronoUnit;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import com.oracle.bmc.model.BmcException;
@@ -54,12 +62,15 @@ public abstract class BmcFSInputStream extends FSInputStream {
 
     protected final RetryMetricsCollector retryMetricsCollector;
 
+    @Setter(value = AccessLevel.PUBLIC)
+    private RangeGetMetricsListener rangeGetMetricsListener;
+
     @Setter(value = AccessLevel.PROTECTED)
     @Getter(value = AccessLevel.PROTECTED)
     protected InputStream sourceInputStream;
 
     protected long currentPosition = 0;
-    protected boolean closed = false;
+    protected volatile boolean closed = false;
 
     @Override
     public long getPos() throws IOException {
@@ -141,6 +152,15 @@ public abstract class BmcFSInputStream extends FSInputStream {
     @Override
     public int read(final byte[] b, final int off, final int len) throws IOException {
         LOG.debug("{}: Attempting to read offset {} length {} from position {}", this, off, len, this.currentPosition);
+        // Invalid caller arguments cannot be recovered by reopening the stream or retrying.
+        if (b == null) {
+            throw new NullPointerException("buffer must not be null");
+        }
+        // Subtraction avoids overflow when checking the end of the requested buffer range.
+        if (off < 0 || len < 0 || off > b.length - len) {
+            throw new IndexOutOfBoundsException(
+                    "offset " + off + ", length " + len + ", buffer length " + b.length);
+        }
         // see https://issues.apache.org/jira/browse/HDFS-10277
         if (len == 0) {
             return 0;
@@ -177,13 +197,28 @@ public abstract class BmcFSInputStream extends FSInputStream {
 
     @Override
     public void close() throws IOException {
-        super.close();
         this.closed = true;
+        super.close();
         if (this.sourceInputStream != null) {
             // specifications says close should not throw any IOExceptions
             FSStreamUtils.closeQuietly(this.sourceInputStream);
             this.sourceInputStream = null;
         }
+    }
+
+    /**
+     * Release the current response without closing the logical stream or changing its position.
+     * Built-in subclasses opt into CanUnbuffer after releasing any additional buffers they own;
+     * custom subclasses must opt in explicitly rather than inherit a capability promise.
+     */
+    public void unbuffer() {
+        InputStream previous = this.sourceInputStream;
+        this.sourceInputStream = null;
+        FSStreamUtils.closeQuietly(previous);
+    }
+
+    public boolean hasCapability(String capability) {
+        return StreamCapabilities.UNBUFFER.equalsIgnoreCase(capability);
     }
 
     /**
@@ -231,6 +266,13 @@ public abstract class BmcFSInputStream extends FSInputStream {
             return;
         }
 
+        // After unbuffering at EOF there is no response to read again, and a ranged GET starting
+        // at the object length would be rejected by Object Storage.
+        if (startPosition > 0 && startPosition == this.status.getLen()) {
+            this.sourceInputStream = new ByteArrayInputStream(new byte[0]);
+            return;
+        }
+
         Range range = null;
         if (startPosition > 0) {
             LOG.debug("Initializing with start position {}", startPosition);
@@ -239,23 +281,65 @@ public abstract class BmcFSInputStream extends FSInputStream {
         }
 
         GetObjectRequest request = this.requestBuilder.get().range(range).build();
+        final boolean instrumentRangeGet = range != null
+                && this.instrumentRangeGetsWhenInitializing()
+                && this.rangeGetMetricsListener != null;
+        final long rangeGetStartTimeNanos = instrumentRangeGet ? System.nanoTime() : 0L;
+        boolean rangeGetIsOwnedByStream = false;
+        RetryMetricsCollector requestCollector = requestRetryMetricsCollector();
 
-        try (RetryMetricsCollector collector = this.retryMetricsCollector) {
+        try (RetryMetricsCollector collector = requestCollector) {
             final GetObjectResponse response = this.objectStorage.getObject(request.toBuilder()
                     .retryConfiguration(collector.getRetryConfiguration()).build());
             LOG.debug(
                     "New stream, opened object with etag {} and size {}",
                     response.getETag(),
                     response.getContentLength());
-            final InputStream dataStream = response.getInputStream();
+            InputStream dataStream = response.getInputStream();
+            if (instrumentRangeGet) {
+                dataStream = new RangeGetMetricsInputStream(dataStream, rangeGetStartTimeNanos, collector);
+            }
             this.sourceInputStream = this.wrap(dataStream);
+            rangeGetIsOwnedByStream = instrumentRangeGet;
             // if range request, use the first byte returned, else it's just 0 (startPosition)
             if (range != null) {
                 this.currentPosition = response.getContentRange().getStartByte();
             } else {
                 this.currentPosition = startPosition;
             }
+        } catch (IOException | RuntimeException e) {
+            // A failed GetObject does not produce a stream that can report its own outcome.
+            if (instrumentRangeGet && !rangeGetIsOwnedByStream) {
+                recordRangeGetMetric(rangeGetStartTimeNanos, 0, e, requestCollector);
+            }
+            throw e;
         }
+    }
+
+    /** Configure a newly created built-in stream before exposing it to readers. Keep existing constructors compatible. */
+    synchronized BmcFSInputStream configureReadRetries(BmcPropertyAccessor properties) {
+        if (retryPolicy != null) {
+            throw new IllegalStateException("Read retry policy is already initialized");
+        }
+        boolean backoff = properties.asBoolean().get(BmcProperties.READ_RETRY_BACKOFF_ENABLED);
+        long delay = properties.asLong().get(BmcProperties.READ_RETRY_DELAY_MILLIS);
+        long maxDelay = backoff ? properties.asLong().get(BmcProperties.READ_RETRY_MAX_DELAY_MILLIS) : delay;
+        long jitter = properties.asLong().get(BmcProperties.READ_RETRY_JITTER_MILLIS);
+        retryPolicy = createReadRetryPolicy(backoff, delay, maxDelay, jitter);
+        return this;
+    }
+
+    /**
+     * Whether a range request created while initializing this stream should be measured. Read-ahead
+     * streams report their range requests in {@link #readAllBytes(Range, byte[])}, while a direct
+     * stream consumes the response body progressively and therefore reports it from the body wrapper.
+     */
+    protected boolean instrumentRangeGetsWhenInitializing() {
+        return false;
+    }
+
+    protected RangeGetMetricsListener getRangeGetMetricsListener() {
+        return rangeGetMetricsListener;
     }
 
     public RetryPolicy retryPolicy() {
@@ -264,32 +348,64 @@ public abstract class BmcFSInputStream extends FSInputStream {
         }
         synchronized (this) {
             if (this.retryPolicy == null) {
-                LOG.info("Read retry policy, maximum retries: {}", readMaxRetries);
-                this.retryPolicy = new RetryPolicy<>()
-                        .handleIf(e -> !this.closed)
-                        .withMaxRetries(readMaxRetries)
-                        .withDelay(Duration.ofSeconds(3))
-                        .withJitter(Duration.ofMillis(200))
-                        .onRetry(e -> {
-                            LOG.info("Read failed, possibly a stale connection. Will close connection and " +
-                                            "re-attempt. Message: {}, Retry count {}",
-                                    e.getLastFailure().getMessage(), e.getAttemptCount());
-                            // reset sourceInputStream, call verifyInitialized to rebuild if needed.
-                            FSStreamUtils.closeQuietly(sourceInputStream);
-                            sourceInputStream = null;
-                        })
-                        .onRetriesExceeded(e -> {
-                            LOG.error("Retries exhausted. Last failure: ", e.getFailure());
-                            FSStreamUtils.closeQuietly(sourceInputStream);
-                            sourceInputStream = null;
-                        });
+                this.retryPolicy = createReadRetryPolicy(false,
+                        (Long) BmcProperties.READ_RETRY_DELAY_MILLIS.getDefaultValue(),
+                        (Long) BmcProperties.READ_RETRY_MAX_DELAY_MILLIS.getDefaultValue(),
+                        (Long) BmcProperties.READ_RETRY_JITTER_MILLIS.getDefaultValue());
             }
         }
         return this.retryPolicy;
     }
 
+    private RetryPolicy<Object> createReadRetryPolicy(boolean backoff, long delay, long maxDelay, long jitter) {
+        // Failsafe represents durations in nanoseconds internally.
+        long maxMillis = Long.MAX_VALUE / 1_000_000;
+        if (delay <= 0 || delay > maxMillis) {
+            throw new IllegalArgumentException(BmcProperties.READ_RETRY_DELAY_MILLIS.getPropertyName()
+                    + " must be positive and fit in nanoseconds");
+        }
+        if (backoff && (maxDelay < delay || maxDelay > maxMillis)) {
+            throw new IllegalArgumentException(BmcProperties.READ_RETRY_MAX_DELAY_MILLIS.getPropertyName()
+                    + " must be at least the initial delay and fit in nanoseconds");
+        }
+        if (jitter < 0 || jitter > delay) {
+            throw new IllegalArgumentException(BmcProperties.READ_RETRY_JITTER_MILLIS.getPropertyName()
+                    + " must be between zero and the initial/fixed delay");
+        }
+        LOG.info("Read retry policy: maximum retries {}, backoff {}, delay {}ms, maximum base delay {}ms, jitter {}ms",
+                readMaxRetries, backoff, delay, backoff ? maxDelay : delay, jitter);
+        RetryPolicy<Object> policy = new RetryPolicy<>()
+                .handleIf(e -> !this.closed)
+                .withMaxRetries(readMaxRetries)
+                .onRetry(e -> {
+                    LOG.info("Read failed, possibly a stale connection. Will close connection and " +
+                                    "re-attempt. Message: {}, Retry count {}",
+                            e.getLastFailure().getMessage(), e.getAttemptCount());
+                    // reset sourceInputStream, call verifyInitialized to rebuild if needed.
+                    FSStreamUtils.closeQuietly(sourceInputStream);
+                    sourceInputStream = null;
+                })
+                .onRetriesExceeded(e -> {
+                    LOG.error("Retries exhausted. Last failure: ", e.getFailure());
+                    FSStreamUtils.closeQuietly(sourceInputStream);
+                    sourceInputStream = null;
+                });
+        if (backoff && maxDelay > delay) {
+            policy.withBackoff(delay, maxDelay, ChronoUnit.MILLIS);
+        } else {
+            policy.withDelay(Duration.ofMillis(delay));
+        }
+        if (jitter > 0) {
+            policy.withJitter(Duration.ofMillis(jitter));
+        }
+        return policy;
+    }
+
     protected void readAllBytes(Range range, byte[] b) throws IOException {
-        try (RetryMetricsCollector collector = this.retryMetricsCollector){
+        final long startTimeNanos = System.nanoTime();
+        Exception failure = null;
+        RetryMetricsCollector requestCollector = requestRetryMetricsCollector();
+        try (RetryMetricsCollector collector = requestCollector) {
             Failsafe.with(retryPolicy()).run(() -> {
                 GetObjectRequest request = this.requestBuilder.get().range(range).build();
                 final GetObjectResponse response = this.objectStorage.getObject(request.toBuilder()
@@ -299,10 +415,111 @@ public abstract class BmcFSInputStream extends FSInputStream {
                 }
             });
         } catch (Exception e) {
+            failure = e;
             if (e.getCause() instanceof IOException) {
                 throw (IOException) e.getCause();
             } else {
                 throw e;
+            }
+        } finally {
+            recordRangeGetMetric(startTimeNanos, b.length, failure, requestCollector);
+        }
+    }
+
+    private RetryMetricsCollector requestRetryMetricsCollector() {
+        if (rangeGetMetricsListener == null) {
+            return retryMetricsCollector;
+        }
+        // The nested retry condition records this request separately and delegates to the
+        // stream collector exactly once, retaining READ totals even when requests overlap.
+        return new RetryMetricsCollector(
+                retryMetricsCollector.getRetryConfiguration(), OCIMetricKeys.READ);
+    }
+
+    private void recordRangeGetMetric(
+            long startTimeNanos,
+            long bytesRead,
+            Exception failure,
+            RetryMetricsCollector collector) {
+        if (rangeGetMetricsListener == null) {
+            return;
+        }
+
+        long elapsedTimeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNanos);
+        try {
+            rangeGetMetricsListener.recordRangeGet(
+                    elapsedTimeMillis,
+                    failure == null ? bytesRead : 0,
+                    failure,
+                    collector.getAttemptCount(),
+                    collector.getRetry503Count(),
+                    collector.getRetry429Count());
+        } catch (RuntimeException metricsFailure) {
+            LOG.warn("Unable to record range GET metrics", metricsFailure);
+        }
+    }
+
+    /** Reports the result of one direct-stream Range GET exactly once. */
+    private final class RangeGetMetricsInputStream extends InputStream {
+        private final InputStream delegate;
+        private final long startTimeNanos;
+        private final RetryMetricsCollector collector;
+        private final AtomicBoolean metricRecorded = new AtomicBoolean(false);
+        private long bytesRead;
+
+        private RangeGetMetricsInputStream(
+                InputStream delegate, long startTimeNanos, RetryMetricsCollector collector) {
+            this.delegate = delegate;
+            this.startTimeNanos = startTimeNanos;
+            this.collector = collector;
+        }
+
+        @Override
+        public int read() throws IOException {
+            try {
+                int value = delegate.read();
+                if (value == EOF) {
+                    recordMetric(null);
+                } else {
+                    bytesRead++;
+                }
+                return value;
+            } catch (IOException e) {
+                recordMetric(e);
+                throw e;
+            }
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            try {
+                int count = delegate.read(b, off, len);
+                if (count == EOF) {
+                    recordMetric(null);
+                } else if (count > 0) {
+                    bytesRead += count;
+                }
+                return count;
+            } catch (IOException e) {
+                recordMetric(e);
+                throw e;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                delegate.close();
+                recordMetric(null);
+            } catch (IOException e) {
+                recordMetric(e);
+                throw e;
+            }
+        }
+
+        private void recordMetric(Exception failure) {
+            if (metricRecorded.compareAndSet(false, true)) {
+                recordRangeGetMetric(startTimeNanos, bytesRead, failure, collector);
             }
         }
     }

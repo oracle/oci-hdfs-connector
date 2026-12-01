@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -71,6 +71,16 @@ public class BmcPropertyAccessorTest {
                                 BmcProperties
                                         .OBJECT_PAYLOAD_CACHING_RECORD_STATS_TIME_INTERVAL_IN_SECONDS),
                 is(180L));
+        assertThat(
+                propertyAccessor.asLong().get(
+                        BmcProperties.VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES),
+                is(1024L * 1024 * 1024));
+        this.configuration.setLong(
+                BmcConstants.VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES_KEY, 512L * 1024 * 1024);
+        assertThat(
+                propertyAccessor.asLong().get(
+                        BmcProperties.VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES),
+                is(512L * 1024 * 1024));
     }
 
     @Test
@@ -84,6 +94,12 @@ public class BmcPropertyAccessorTest {
         assertThat(propertyAccessor.asInteger().get(BmcProperties.READ_TIMEOUT_MILLIS), is(50));
         assertThat(
                 propertyAccessor.asInteger().get(BmcProperties.MULTIPART_PART_SIZE_IN_MB), is(128));
+        assertThat(
+                propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_RANGES),
+                is(1024));
+        assertThat(
+                propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_PHYSICAL_READS),
+                is(1024));
     }
 
     @Test

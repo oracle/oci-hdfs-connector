@@ -22,6 +22,83 @@ HDFS Connector provides support for delegation token configurator that injects a
 
 API reference can be found [here](https://docs.cloud.oracle.com/tools/hdfs/latest/).
 
+### Vectored reads and rollback
+
+Built-in input streams enable native asynchronous vectored reads by default. Read-ahead
+and in-memory buffering configure sequential reads; they do not disable native vectored
+reads. To roll back to Hadoop's positioned-read fallback across all built-in read modes,
+set `fs.oci.vectored.read.enabled=false` before creating the filesystem. Recreate existing
+filesystem instances (or restart the job) for the setting to take effect. Bucket-specific
+overrides use `fs.oci.vectored.read.enabled.<bucket>.<namespace>`.
+
+With this setting disabled, the connector stops advertising native vectored IO and retains
+the configured direct, in-memory, or read-ahead stream. Custom input stream classes keep
+their own behavior and capabilities. Restore the default with
+`fs.oci.vectored.read.enabled=true`.
+
+### Optional async vectored IO
+
+Enable the Netty range-GET transport for the built-in direct stream:
+
+```properties
+fs.oci.io.vectored.async.enabled=true
+```
+
+The async flag defaults to `false` and requires `fs.oci.vectored.read.enabled=true`.
+With native vectored reads enabled, Hadoop 3.4's `FileRange` and `readVectored` APIs use
+the connector's vectored implementation. With the async flag enabled and a supported transport,
+the existing `BmcVectoredFSInputStream` dispatches its range GETs through Netty. Otherwise it
+uses the OCI SDK. Both paths share validation, range merging, stream concurrency, and statistics.
+
+Both transports publish non-empty range results through the shared `ForkJoinPool.commonPool()`, which
+must have worker threads enabled. Completion callbacks can wait for other ranges through
+`CompletableFuture.get()` or `join()`; these waits use managed blocking, including when the
+common pool has one worker. Callbacks that perform other blocking work should use an async
+continuation, such as `thenApplyAsync`, with an application-provided executor.
+
+| Property | Default | Purpose |
+| --- | --- | --- |
+| `fs.oci.io.vectored.async.io.threads` | `2` | Netty event-loop threads. |
+| `fs.oci.io.vectored.max.concurrency` | `4` | Datastore-wide concurrent range GETs (maximum 64). |
+| `fs.oci.io.vectored.queue.capacity` | `64` | Datastore-wide pending range requests. |
+| `fs.oci.io.vectored.max.inflight.bytes` | `268435456` | Active range byte budget; `0` disables the limit. |
+| `fs.oci.vectored.active.range.reads` | `4` | Concurrent physical reads per stream, across all its batches; applies to SDK and Netty. |
+| `fs.oci.vectored.read.min.seek.size` | `131072` | Merge gaps strictly smaller than this value; `0` disables merging. |
+| `fs.oci.vectored.read.max.merged.size` | `2097152` | Largest merged range; both paths enforce the existing 100 MiB safety limit. |
+| `fs.oci.vectored.read.max.ranges` | `1024` | Logical ranges per call. |
+| `fs.oci.vectored.read.max.total.requested.bytes` | `1073741824` | Requested logical bytes per call. |
+| `fs.oci.vectored.read.max.physical.reads` | `1024` | Physical range GETs per call. |
+
+Netty is not selected for custom streams/clients, in-memory or read-ahead policies, HTTP
+proxies, delegation tokens, or transport initialization failure. Built-in streams retain
+the SDK vectored path when native vectored reads are enabled; custom streams retain
+their own capabilities. Disabling native vectored reads uses Hadoop's positioned-read fallback.
+Sequential reads retain their existing stream policy. Cancellation, `unbuffer`, stream close,
+ETag pinning, bounded admission, and datastore shutdown are covered by the async tests.
+Refreshable authentication providers receive one credential refresh after an HTTP 401;
+the vectored stream schedules retryable GET failures without blocking its event-loop threads.
+Request signing runs on bounded workers before channel acquisition, so credential refresh during
+signing cannot block Netty event loops. The signing workers and their queue use the configured
+async concurrency and queue limits. A read-retry count of `-1` retains unlimited retry attempts;
+`0` disables retries, and cancellation or stream close still stops pending retries.
+Existing SDK request and outer stream retry policies are unchanged. Async connection and byte
+limits are shared across streams; they do not replace the per-stream active-range limit.
+Async range-future delivery and user callbacks run off the Netty event loop and the dispatch executor.
+
+Vectored batch counts and byte totals are emitted under their metric keys as sums across batches.
+Active/pending request counts and active bytes are gauges using the latest recorded sample;
+the pending-request high-water mark uses the maximum sample. These values are not exported as
+request counts or latency averages. Existing elapsed-time metrics retain their latency aggregation.
+
+The optional `contract/oci-asyncio.xml` overlay and `TestAsyncIOBmcContractVectoredRead`
+exercise the Hadoop and Parquet vectored APIs with async enabled. Live contract tests require
+the normal OCI test credentials. On Java 8:
+
+```sh
+mvn test -pl hdfs-connector -Dtest='BmcAsyncIOIntegrationTest,BmcVectoredFSInputStreamTest,OciNettyRangeGetTransportTest,BmcAsyncVectoredAdmissionControllerTest'
+mvn test -pl hdfs-connector -Dtest=TestAsyncIOBmcContractVectoredRead
+```
+
 ## Help
 
 See the “Questions or Feedback?” section [here](https://docs.cloud.oracle.com/Content/API/SDKDocs/hdfsconnector.htm#questions).
@@ -68,7 +145,7 @@ Please consult the [security guide](./SECURITY.md) for our responsible security 
 
 ## License
 
-Copyright (c) 2016, 2024, Oracle and/or its affiliates.  All rights reserved.
+Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
 This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
 or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
 

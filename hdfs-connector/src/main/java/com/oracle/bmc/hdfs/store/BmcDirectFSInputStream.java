@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -12,6 +12,8 @@ import com.oracle.bmc.hdfs.util.FSStreamUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.IOUtils;
 import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.CanUnbuffer;
+import org.apache.hadoop.fs.StreamCapabilities;
 import org.apache.hadoop.fs.FileSystem.Statistics;
 
 import java.util.function.Supplier;
@@ -23,7 +25,8 @@ import com.oracle.bmc.objectstorage.requests.GetObjectRequest;
  * range request to the new position.
  */
 @Slf4j
-public class BmcDirectFSInputStream extends BmcFSInputStream {
+public class BmcDirectFSInputStream extends BmcFSInputStream
+        implements CanUnbuffer, StreamCapabilities {
 
     public BmcDirectFSInputStream(
             final ObjectStorage objectStorage,
@@ -33,6 +36,11 @@ public class BmcDirectFSInputStream extends BmcFSInputStream {
             final Statistics statistics,
             final RetryMetricsCollector retryMetricsCollector) {
         super(objectStorage, status, requestBuilder, readMaxRetries, statistics, retryMetricsCollector);
+    }
+
+    @Override
+    protected boolean instrumentRangeGetsWhenInitializing() {
+        return true;
     }
 
     @Override

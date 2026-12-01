@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
+ * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
+ * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
+ */
 package com.oracle.bmc.hdfs.monitoring;
 
 import org.junit.Test;
@@ -56,6 +61,7 @@ public class OCIMetricTest {
     @Test
     public void constantsPresent() {
         assertNotNull(OCIMetricKeys.READ);
+        assertNotNull(OCIMetricKeys.VECTORED_READ);
         assertNotNull(OCIMetricKeys.WRITE);
         assertNotNull(OCIMetricKeys.HEAD);
         assertNotNull(OCIMetricKeys.LIST);
@@ -65,5 +71,20 @@ public class OCIMetricTest {
         assertNotNull(OCIMetricKeys.WRITE_CREATE_MULTIPART);
         assertNotNull(OCIMetricKeys.WRITE_COMMIT_MULTIPART);
         assertNotNull(OCIMetricKeys.WRITE_ABORT_MULTIPART);
+    }
+
+    @Test
+    public void holdsVectoredReadCounters() {
+        OCIMetricWithVectoredReadCounts metric = new OCIMetricWithVectoredReadCounts(
+                OCIMetricKeys.VECTORED_READ, 25.0, "bkt",
+                2, 8, 3, 4096, 1, 2);
+
+        assertEquals(2, metric.getOperations());
+        assertEquals(8, metric.getRangesRequested());
+        assertEquals(3, metric.getRangesMerged());
+        assertEquals(4096, metric.getBytesDiscarded());
+        assertEquals(1, metric.getChangeDetectionViolations());
+        assertEquals(2, metric.getExceptions());
+        assertNotNull(metric.toString());
     }
 }

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -97,6 +97,11 @@ public final class BmcConstants {
 
     public static final String  READ_MAX_RETRIES_KEY = "fs.oci.client.http.readmaxretries";
 
+    public static final String READ_RETRY_BACKOFF_ENABLED_KEY = "fs.oci.client.read.retry.backoff.enabled";
+    public static final String READ_RETRY_DELAY_MILLIS_KEY = "fs.oci.client.read.retry.delay.millis";
+    public static final String READ_RETRY_MAX_DELAY_MILLIS_KEY = "fs.oci.client.read.retry.max.delay.millis";
+    public static final String READ_RETRY_JITTER_MILLIS_KEY = "fs.oci.client.read.retry.jitter.millis";
+
     public static final String  WRITE_MAX_RETRIES_KEY = "fs.oci.client.http.writemaxretries";
 
     public static final String MULTIPART_ALLOWED_KEY = "fs.oci.client.multipart.allowed";
@@ -123,6 +128,11 @@ public final class BmcConstants {
     public static final String RETRY_TIMEOUT_IN_SECONDS_KEY = "fs.oci.client.retry.timeout.seconds";
 
     public static final String RETRY_JITTER_IN_MILLIS_KEY = "fs.oci.client.retry.jitter.millis";
+
+    public static final String RETRY_BACKOFF_CAPPED_KEY = "fs.oci.client.retry.backoff.capped";
+
+    public static final String RETRY_CIRCUIT_BREAKER_OPEN_ENABLED_KEY =
+            "fs.oci.client.retry.circuitbreaker.open.enabled";
 
     public static final String RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS_KEY =
             "fs.oci.client.retry.reset.threshold.seconds";
@@ -235,6 +245,62 @@ public final class BmcConstants {
     public static final String BATCH_DELETE_SIZE_KEY = "fs.oci.client.batch.delete.size";
 
     public static final String OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB_KEY = "fs.oci.first.read.optimization.for.ttfb";
+
+    // Vectored Read Configuration Keys
+    /** Enable native asynchronous vectored reads. Set false for the Hadoop fallback. */
+    public static final String VECTORED_READ_ENABLED_KEY = "fs.oci.vectored.read.enabled";
+
+    /**
+     * Minimum gap between ranges to avoid merging (in bytes).
+     * Ranges closer than this value will be merged into a single GET request.
+     * Default: 128KB (131072 bytes)
+     */
+    public static final String VECTORED_READ_MIN_SEEK_SIZE_KEY = "fs.oci.vectored.read.min.seek.size";
+
+    /**
+     * Maximum size of a merged range (in bytes).
+     * Merged ranges will not exceed this size.
+     * Default: 2MB (2097152 bytes)
+     */
+    public static final String VECTORED_READ_MAX_MERGED_SIZE_KEY = "fs.oci.vectored.read.max.merged.size";
+
+    /**
+     * Maximum concurrent range reads per vectored read operation.
+     * Higher values increase parallelism but consume more threads.
+     * Default: 4
+     */
+    public static final String VECTORED_READ_ACTIVE_RANGE_READS_KEY = "fs.oci.vectored.active.range.reads";
+
+    /** Maximum number of logical ranges accepted by one vectored-read call. Default: 1024. */
+    public static final String VECTORED_READ_MAX_RANGES_KEY = "fs.oci.vectored.read.max.ranges";
+
+    /** Maximum aggregate logical bytes accepted by one vectored-read call. Default: 1 GiB. */
+    public static final String VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES_KEY =
+            "fs.oci.vectored.read.max.total.requested.bytes";
+
+    /** Maximum physical Object Storage range reads planned for one call. Default: 1024. */
+    public static final String VECTORED_READ_MAX_PHYSICAL_READS_KEY =
+            "fs.oci.vectored.read.max.physical.reads";
+
+    /** Maximum concurrent async vectored range GETs per datastore. */
+    public static final String VECTORED_READ_MAX_CONCURRENCY_KEY =
+        "fs.oci.io.vectored.max.concurrency";
+
+    /** Maximum async vectored range GETs waiting for datastore admission. */
+    public static final String VECTORED_READ_QUEUE_CAPACITY_KEY =
+        "fs.oci.io.vectored.queue.capacity";
+
+    /** Maximum bytes reserved by active async vectored range GETs per datastore. Zero disables the limit. */
+    public static final String VECTORED_READ_MAX_INFLIGHT_BYTES_KEY =
+        "fs.oci.io.vectored.max.inflight.bytes";
+
+    /** Enables the direct-stream Netty transport for vectored range GETs. */
+    public static final String VECTORED_READ_ASYNC_ENABLED_KEY =
+        "fs.oci.io.vectored.async.enabled";
+
+    /** Number of Netty event-loop threads for async vectored range GETs. */
+    public static final String VECTORED_READ_ASYNC_IO_THREADS_KEY =
+        "fs.oci.io.vectored.async.io.threads";
 
     /**
      * Following are the properties related to OCI monitoring for the connector

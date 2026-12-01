@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- Optional outer stream-read retry overlay; independent of oci-request-recovery.xml. -->
+<configuration>
+  <property><name>fs.oci.client.http.readmaxretries</name><value>10</value></property>
+  <property><name>fs.oci.client.read.retry.backoff.enabled</name><value>true</value></property>
+  <property><name>fs.oci.client.read.retry.delay.millis</name><value>1000</value></property>
+  <property><name>fs.oci.client.read.retry.max.delay.millis</name><value>60000</value></property>
+  <property><name>fs.oci.client.read.retry.jitter.millis</name><value>1000</value></property>
+</configuration>

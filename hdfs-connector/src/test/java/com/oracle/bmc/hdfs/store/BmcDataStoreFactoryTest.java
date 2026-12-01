@@ -106,6 +106,22 @@ public class BmcDataStoreFactoryTest {
     }
 
     @Test
+    public void requestRecoveryConfigurationReachesClientBuilder() throws Exception {
+        when(mockBooleanAccessor.get(BmcProperties.RETRY_BACKOFF_CAPPED)).thenReturn(true);
+        when(mockBooleanAccessor.get(BmcProperties.RETRY_CIRCUIT_BREAKER_OPEN_ENABLED)).thenReturn(true);
+        setUpStubForCreateAuthenticator();
+        setUpObjectStorageClientBuilder();
+        whenNew(ObjectStorageClient.class).withAnyArguments().thenReturn(mockObjectStorageClient);
+        factoryUnderTest.createClient(mockPropAccessor);
+        ArgumentCaptor<ClientConfiguration> captor = ArgumentCaptor.forClass(ClientConfiguration.class);
+        verify(mockObjectStorageClientBuilder).configuration(captor.capture());
+        assertTrue(captor.getValue().getRetryConfiguration().getDelayStrategy()
+                instanceof com.oracle.bmc.hdfs.waiter.CappedExponentialBackoffStrategy);
+        assertTrue(captor.getValue().getRetryConfiguration().getRetryCondition()
+                instanceof com.oracle.bmc.retrier.RetryOnOpenCircuitBreakerDefaultRetryCondition);
+    }
+
+    @Test
     public void createClient_withNoProxy_shouldUseObjectStorageClientConstructor()
             throws Exception {
         setUpStubForCreateAuthenticator();

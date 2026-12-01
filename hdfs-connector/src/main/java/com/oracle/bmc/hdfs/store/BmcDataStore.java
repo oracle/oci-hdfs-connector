@@ -1,9 +1,12 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
 package com.oracle.bmc.hdfs.store;
+
+import com.oracle.bmc.hdfs.retrier.ObjectStorageRetryConfiguration;
+import com.oracle.bmc.retrier.RetryConfiguration;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInput;
@@ -24,7 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import com.google.common.base.Function;
 import java.util.function.Supplier;
@@ -131,6 +135,8 @@ public class BmcDataStore implements AutoCloseable{
     private final ExecutorService parallelUploadExecutor;
     private final ExecutorService parallelRenameExecutor;
     private final ExecutorService parallelDownloadExecutor;
+    private final ExecutorService vectoredReadExecutor;
+    private final ScheduledExecutorService vectoredRetryExecutor;
     private final ExecutorService parallelDeleteExecutor;
     private final RequestBuilder requestBuilder;
     private final long blockSizeInBytes;
@@ -153,13 +159,17 @@ public class BmcDataStore implements AutoCloseable{
 
     private final UploadConfiguration uploadConfiguration;
 
-    private final long retryTimeoutInSeconds;
-    private final long retryResetThresholdInSeconds;
+    private final RetryConfiguration requestRetryConfiguration;
     private final long requestCoalescingWaitTimeInmillis;
     private RequestCoalescer<String, HeadObjectResponse> headObjectRequestCoalescer;
 
     private final boolean firstReadOptimizationForTTFBEnabled;
     private final boolean parquetCacheEnabled;
+    // Vectored read configuration
+    private final boolean vectoredReadEnabled;
+    private final VectoredReadContext vectoredReadContext;
+    private final BmcAsyncVectoredAdmissionController vectoredAdmissionController;
+    private final AsyncRangeGetTransport asyncRangeGetTransport;
 
     private final boolean batchDeleteEnabled;
     private final int batchDeleteSize;
@@ -171,7 +181,26 @@ public class BmcDataStore implements AutoCloseable{
             final String bucket,
             final Statistics statistics,
             OCIMonitorPluginHandler ociMonitorPluginHandler) {
+        this(
+                propertyAccessor,
+                objectStorage,
+                namespace,
+                bucket,
+                statistics,
+                ociMonitorPluginHandler,
+                null);
+    }
+
+    BmcDataStore(
+            final BmcPropertyAccessor propertyAccessor,
+            final ObjectStorage objectStorage,
+            final String namespace,
+            final String bucket,
+            final Statistics statistics,
+            OCIMonitorPluginHandler ociMonitorPluginHandler,
+            AsyncRangeGetTransport asyncRangeGetTransport) {
         this.propertyAccessor = propertyAccessor;
+        this.requestRetryConfiguration = ObjectStorageRetryConfiguration.forRequests(propertyAccessor);
         this.objectStorage = configureObjectStorage(objectStorage, propertyAccessor);
         this.statistics = statistics;
         this.bucket = bucket;
@@ -250,14 +279,79 @@ public class BmcDataStore implements AutoCloseable{
         this.recursiveDirListingFetchSize =
                 propertyAccessor.asInteger().get(BmcProperties.RECURSIVE_DIR_LISTING_FETCH_SIZE);
         this.ociMonitorPluginHandler = ociMonitorPluginHandler;
-        this.retryTimeoutInSeconds = propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_IN_SECONDS);
-        this.retryResetThresholdInSeconds = propertyAccessor.asLong().get(BmcProperties.RETRY_TIMEOUT_RESET_THRESHOLD_IN_SECONDS);
         this.firstReadOptimizationForTTFBEnabled = propertyAccessor.asBoolean().get(BmcProperties.OCI_FIRST_READ_OPTIMIZATION_FOR_TTFB);
 
         this.parquetCacheEnabled = propertyAccessor.asBoolean().get(BmcProperties.OBJECT_PARQUET_CACHING_ENABLED);
+        this.asyncRangeGetTransport = asyncRangeGetTransport;
 
+        // Initialize vectored read configuration
+        this.vectoredReadEnabled = propertyAccessor.asBoolean().get(BmcProperties.VECTORED_READ_ENABLED);
+        this.vectoredReadContext = VectoredReadContext.builder()
+                .minSeekForVectorReads(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MIN_SEEK_SIZE))
+                .maxReadSizeForVectorReads(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_MERGED_SIZE))
+                .activeRangeReads(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_ACTIVE_RANGE_READS))
+                .maxRangesPerRequest(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_RANGES))
+                .maxTotalRequestedBytes(
+                        propertyAccessor.asLong().get(BmcProperties.VECTORED_READ_MAX_TOTAL_REQUESTED_BYTES))
+                .maxPhysicalReads(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_PHYSICAL_READS))
+                // A vectored batch must never combine bytes from different
+                // object versions. Keep this explicit at the production wiring
+                // point rather than relying only on the context default.
+                .changeDetectionEnabled(true)
+                // These datastore limits apply only to the async vectored transport.
+                .asyncMaxConcurrency(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_MAX_CONCURRENCY))
+                .asyncQueueCapacity(
+                        propertyAccessor.asInteger().get(BmcProperties.VECTORED_READ_QUEUE_CAPACITY))
+                .asyncMaxInFlightBytes(
+                        propertyAccessor.asLong().get(BmcProperties.VECTORED_READ_MAX_INFLIGHT_BYTES))
+                .build();
+        this.vectoredReadContext.validate();
+        // The shared vectored stream remains available through the SDK when async is
+        // disabled or the factory cannot provide a compatible transport.
+        boolean asyncReadEnabled = this.vectoredReadEnabled && asyncRangeGetTransport != null
+                && propertyAccessor.asBoolean().get(BmcProperties.VECTORED_READ_ASYNC_ENABLED);
+        if (asyncReadEnabled) {
+            int concurrency = vectoredReadContext.getAsyncMaxConcurrency();
+            int queueCapacity = vectoredReadContext.getAsyncQueueCapacity();
+            this.vectoredReadExecutor = createVectoredReadExecutor(concurrency, queueCapacity);
+            this.vectoredRetryExecutor = Executors.newSingleThreadScheduledExecutor(
+                    new ThreadFactoryBuilder().setDaemon(true)
+                            .setNameFormat("bmcs-hdfs-vectored-retry-%d").build());
+            // Share async request and byte budgets across all streams in this datastore;
+            // each stream still enforces the context's active-range-read limit.
+            this.vectoredAdmissionController = new BmcAsyncVectoredAdmissionController(
+                    concurrency, queueCapacity, vectoredReadContext.getAsyncMaxInFlightBytes());
+            LOG.info("Async transport enabled for existing vectored stream: {}", vectoredReadContext);
+        } else {
+            this.vectoredReadExecutor = null;
+            this.vectoredRetryExecutor = null;
+            this.vectoredAdmissionController = null;
+        }
         this.batchDeleteEnabled = propertyAccessor.asBoolean().get(BmcProperties.BATCH_DELETE_ENABLED);
         this.batchDeleteSize = propertyAccessor.asInteger().get(BmcProperties.BATCH_DELETE_SIZE);
+        LOG.info("Vectored read context: {}", vectoredReadContext);
+    }
+
+    private ExecutorService createVectoredReadExecutor(int concurrency, int queueCapacity) {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                concurrency,
+                concurrency,
+                getThreadsTimeoutInSeconds(propertyAccessor),
+                THREAD_KEEP_ALIVE_TIME_UNIT,
+                new ArrayBlockingQueue<>(queueCapacity),
+                new ThreadFactoryBuilder()
+                        .setDaemon(true)
+                        .setNameFormat("bmcs-hdfs-vectored-read-%d")
+                        .build(),
+                new ThreadPoolExecutor.AbortPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     public static int getReadAheadSizeInBytes(BmcPropertyAccessor propertyAccessor) {
@@ -743,7 +837,7 @@ public class BmcDataStore implements AutoCloseable{
     private ListObjectsResponse getListObjectsResponse(ListObjectsRequest request) {
         Stopwatch sw = Stopwatch.createStarted();
         ListObjectsResponse response = null;
-        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.LIST, retryTimeoutInSeconds, retryResetThresholdInSeconds);
+        RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.LIST);
 
         try {
             request = ListObjectsRequest.builder()
@@ -772,7 +866,7 @@ public class BmcDataStore implements AutoCloseable{
         Stopwatch sw = Stopwatch.createStarted();
         HeadObjectResponse response;
         final AtomicBoolean isCoalesced = new AtomicBoolean(false);
-        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.HEAD, retryTimeoutInSeconds, retryResetThresholdInSeconds);
+        RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.HEAD);
 
         try {
             final HeadObjectRequest requestWithCollector = HeadObjectRequest.builder()
@@ -826,7 +920,7 @@ public class BmcDataStore implements AutoCloseable{
     private DeleteObjectResponse getDeleteObjectResponse(DeleteObjectRequest request) {
         Stopwatch sw = Stopwatch.createStarted();
         DeleteObjectResponse response;
-        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.DELETE, retryTimeoutInSeconds, retryResetThresholdInSeconds);
+        RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.DELETE);
 
         try {
             request = DeleteObjectRequest.builder()
@@ -878,6 +972,11 @@ public class BmcDataStore implements AutoCloseable{
         To close the executor Services to avoid thread leaking causing OOM
          */
         closeExecutorService(this.parallelDownloadExecutor, TIMEOUT_EXECUTOR_SHUTDOWN, TIME_UNIT_EXECUTOR_SHUTDOWN);
+        if (this.asyncRangeGetTransport != null) {
+            this.asyncRangeGetTransport.close();
+        }
+        closeExecutorService(this.vectoredReadExecutor, TIMEOUT_EXECUTOR_SHUTDOWN, TIME_UNIT_EXECUTOR_SHUTDOWN);
+        closeExecutorService(this.vectoredRetryExecutor, TIMEOUT_EXECUTOR_SHUTDOWN, TIME_UNIT_EXECUTOR_SHUTDOWN);
         closeExecutorService(this.parallelUploadExecutor, TIMEOUT_EXECUTOR_SHUTDOWN, TIME_UNIT_EXECUTOR_SHUTDOWN);
         closeExecutorService(this.parallelRenameExecutor, TIMEOUT_EXECUTOR_SHUTDOWN, TIME_UNIT_EXECUTOR_SHUTDOWN);
         closeExecutorService(this.parallelDeleteExecutor, TIMEOUT_EXECUTOR_SHUTDOWN, TIME_UNIT_EXECUTOR_SHUTDOWN);
@@ -1407,7 +1506,7 @@ public class BmcDataStore implements AutoCloseable{
 
         final ByteArrayInputStream bais = new ByteArrayInputStream(new byte[0]);
         final PutObjectResponse response;
-        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE, retryTimeoutInSeconds, retryResetThresholdInSeconds);
+        RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE);
 
         try {
             response = this.objectStorage.putObject(this.requestBuilder.putObjectWithIfNoneMatch(key, bais, 0L, collector));
@@ -1537,6 +1636,7 @@ public class BmcDataStore implements AutoCloseable{
     private void recordOCIStats(String key, long overallTime, Exception e, int retryAttempts, int retry503Count, int retry429Count, boolean isCoalesced) {
         ociMonitorPluginHandler.recordStats(key, overallTime, e, retryAttempts, retry503Count, retry429Count, isCoalesced);
     }
+
     /**
      * A method to list all files/dirs in a given directory in a flat manner. This is done without using any
      * delimiters in the OSS list objects API.
@@ -1744,12 +1844,7 @@ public class BmcDataStore implements AutoCloseable{
             if (fileStatusInfo == null && checkOnlyExists) {
                 return null;
             }
-            return new FileStatus(fileStatusInfo.contentLength,
-                    fileStatusInfo.isDirectory,
-                    BLOCK_REPLICATION,
-                    this.blockSizeInBytes,
-                    fileStatusInfo.modificationTime,
-                    path);
+            return fileStatusInfo.toFileStatus(this.blockSizeInBytes, path);
         } catch (UncheckedExecutionException ee) {
             if (ee.getCause() instanceof IOException) {
                 throw (IOException) ee.getCause();
@@ -1794,7 +1889,8 @@ public class BmcDataStore implements AutoCloseable{
                     : getHeadObjectResponse(this.requestBuilder.headObject(key));
             return new FileStatusInfo(response.getContentLength(),
                     false,
-                    response.getLastModified().getTime());
+                    response.getLastModified().getTime(),
+                    response.getETag());
         } catch (final BmcException e) {
             // also try to query for a directory with this key name
             if (e.getStatusCode() == 404) {
@@ -1805,7 +1901,7 @@ public class BmcDataStore implements AutoCloseable{
             } else if (e.getStatusCode() == 412) {
                 // Optimization: file exists but ETag didn't match : treat as valid case
                 // Passing contentLength = -1L for file
-                return new FileStatusInfo(-1L, false, System.currentTimeMillis());
+                return new FileStatusInfo(-1L, false, System.currentTimeMillis(), null);
             } else {
                 LOG.debug("Failed to get object metadata for {}", key, e);
                 throw new IOException("Unable to fetch file status for: " + key, e);
@@ -1875,7 +1971,8 @@ public class BmcDataStore implements AutoCloseable{
                         : getHeadObjectResponse(this.requestBuilder.headObject(key));
                 return new FileStatusInfo(0L,
                         true,
-                        response.getLastModified().getTime());
+                        response.getLastModified().getTime(),
+                        response.getETag());
             } catch (final BmcException e) {
                 // If the marker object is missing, assume the directory does not exist
                 if (e.getStatusCode() == 404) {
@@ -1883,7 +1980,7 @@ public class BmcDataStore implements AutoCloseable{
                 } else if (e.getStatusCode() == 412){
                     // Optimization: directory exists but ETag didn't match : treat as valid case
                     // Passing contentLength = 0L for directory
-                    return new FileStatusInfo(0L, true, System.currentTimeMillis());
+                    return new FileStatusInfo(0L, true, System.currentTimeMillis(), null);
                 } else {
                     LOG.debug("Failed to get object metadata for {}", key, e);
                     throw new IOException("Unable to fetch file status for: " + key, e);
@@ -1916,14 +2013,16 @@ public class BmcDataStore implements AutoCloseable{
             if (objSummary.getSize() != 0L) {
                 return new FileStatusInfo(objSummary.getSize(),
                         false,
-                        objSummary.getTimeModified().getTime());
+                        objSummary.getTimeModified().getTime(),
+                        null);
             }
             modifiedTime = objSummary.getTimeCreated().getTime();
         }
 
         return new FileStatusInfo(0L,
                 true,
-                modifiedTime);
+                modifiedTime,
+                null);
     }
 
     private static class ObjectMetadataNotFoundException extends RuntimeException {
@@ -1950,7 +2049,7 @@ public class BmcDataStore implements AutoCloseable{
             final int bufferSizeInBytes,
             final Statistics statistics) {
         LOG.debug("Opening read stream for {}", path);
-        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.READ, retryTimeoutInSeconds, retryResetThresholdInSeconds);
+        RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.READ);
         final Supplier<GetObjectRequest.Builder> requestBuilder =
                 new GetObjectRequestFunction(path, collector);
 
@@ -1964,20 +2063,18 @@ public class BmcDataStore implements AutoCloseable{
                             this.statistics);
             return readStreamInstance;
         }
+        BmcFSInputStream sequentialStream;
         if (this.useInMemoryReadBuffer) {
-            return new StatsMonitorInputStream(new BmcInMemoryFSInputStream(
+            sequentialStream = new BmcInMemoryFSInputStream(
                     this.objectStorage,
                     status,
                     requestBuilder,
                     this.propertyAccessor.asInteger().get(BmcProperties.READ_MAX_RETRIES),
                     this.statistics,
-                    collector),
-                    ociMonitorPluginHandler, collector);
-        }
-        if (this.useReadAhead) {
+                    collector).configureReadRetries(this.propertyAccessor);
+        } else if (this.useReadAhead) {
             if (this.readAheadBlockCount > 1) {
-                return new StatsMonitorInputStream(
-                        new BmcParallelReadAheadFSInputStream(
+                sequentialStream = new BmcParallelReadAheadFSInputStream(
                                 this.objectStorage,
                                 status,
                                 requestBuilder,
@@ -1986,26 +2083,64 @@ public class BmcDataStore implements AutoCloseable{
                                 this.parallelDownloadExecutor,
                                 this.readAheadSizeInBytes,
                                 this.readAheadBlockCount,
-                                collector, firstReadOptimizationForTTFBEnabled), ociMonitorPluginHandler, collector);
+                                collector, firstReadOptimizationForTTFBEnabled)
+                        .configureReadRetries(this.propertyAccessor);
+            } else {
+                sequentialStream = new BmcReadAheadFSInputStream(
+                        this.objectStorage,
+                        status,
+                        requestBuilder,
+                        this.propertyAccessor.asInteger().get(BmcProperties.READ_MAX_RETRIES),
+                        this.statistics,
+                        this.readAheadSizeInBytes,
+                        this.parquetCacheString, collector, firstReadOptimizationForTTFBEnabled, parquetCacheEnabled)
+                        .configureReadRetries(this.propertyAccessor);
             }
-            return new StatsMonitorInputStream(
-                    new BmcReadAheadFSInputStream(
-                            this.objectStorage,
-                            status,
-                            requestBuilder,
-                            this.propertyAccessor.asInteger().get(BmcProperties.READ_MAX_RETRIES),
-                            this.statistics,
-                            this.readAheadSizeInBytes,
-                            this.parquetCacheString, collector, firstReadOptimizationForTTFBEnabled, parquetCacheEnabled), ociMonitorPluginHandler, collector);
         } else {
-            return new StatsMonitorInputStream(
-                    new BmcDirectFSInputStream(
-                            this.objectStorage,
-                            status,
-                            requestBuilder,
-                            this.propertyAccessor.asInteger().get(BmcProperties.READ_MAX_RETRIES),
-                            this.statistics, collector),ociMonitorPluginHandler, collector);
+            sequentialStream = null;
         }
+
+        if (!this.vectoredReadEnabled) {
+            if (sequentialStream == null) {
+                sequentialStream = new BmcDirectFSInputStream(
+                        this.objectStorage, status, requestBuilder,
+                        this.propertyAccessor.asInteger().get(BmcProperties.READ_MAX_RETRIES),
+                        this.statistics, collector).configureReadRetries(this.propertyAccessor);
+            }
+            StatsMonitorInputStream monitoredReadStream =
+                    new StatsMonitorInputStream(sequentialStream, ociMonitorPluginHandler, collector);
+            sequentialStream.setRangeGetMetricsListener(monitoredReadStream);
+            return monitoredReadStream;
+        }
+
+        BmcVectoredFSInputStream vectoredStream = new BmcVectoredFSInputStream(
+                this.objectStorage,
+                status,
+                requestBuilder,
+                this.propertyAccessor.asInteger().get(BmcProperties.READ_MAX_RETRIES),
+                this.statistics,
+                this.vectoredReadExecutor == null ? this.parallelDownloadExecutor : this.vectoredReadExecutor,
+                this.vectoredReadContext,
+                collector);
+        vectoredStream.configureReadRetries(this.propertyAccessor);
+        // Read-ahead and in-memory are sequential-read policies. Compose them
+        // with a position-independent native vectored delegate so enabling one
+        // optimization never disables the other at the Hadoop API boundary.
+        FSInputStream readStream = sequentialStream == null
+                ? vectoredStream
+                : new BmcVectoredReadDelegatingFSInputStream(sequentialStream, vectoredStream);
+        StatsMonitorInputStream monitoredReadStream =
+                new StatsMonitorInputStream(readStream, ociMonitorPluginHandler, collector);
+        if (vectoredAdmissionController != null) {
+            vectoredStream.setAsyncTransport(asyncRangeGetTransport, vectoredAdmissionController,
+                    vectoredRetryExecutor, () -> new RetryMetricsCollector(
+                            requestRetryConfiguration, OCIMetricKeys.READ));
+        }
+        vectoredStream.setRangeGetMetricsListener(monitoredReadStream);
+        if (sequentialStream != null) {
+            sequentialStream.setRangeGetMetricsListener(monitoredReadStream);
+        }
+        return monitoredReadStream;
     }
 
     /**
@@ -2031,7 +2166,7 @@ public class BmcDataStore implements AutoCloseable{
             bufferSizeInBytes = lengthPerUploadPart * MiB;
             LOG.debug("Buffer size in bytes: {}", bufferSizeInBytes);
         }
-        RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.WRITE_PART, retryTimeoutInSeconds, retryResetThresholdInSeconds);
+        RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE_PART);
 
         final BiFunction<Long, InputStream, UploadRequest> requestBuilderFn =
                 new UploadDetailsFunction(this.pathToObject(path), allowOverwrite, progress, collector);
@@ -2075,7 +2210,7 @@ public class BmcDataStore implements AutoCloseable{
                     bufferSizeInBytes,
                     parallelUploadExecutor,
                     this.propertyAccessor.asInteger().get(BmcProperties.WRITE_MAX_RETRIES),
-                    new RetryMetricsCollector(OCIMetricKeys.WRITE, retryTimeoutInSeconds, retryResetThresholdInSeconds),
+                    new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.WRITE),
                     true, uploadConfiguration),
                     ociMonitorPluginHandler,
                     collector);
@@ -2106,7 +2241,7 @@ public class BmcDataStore implements AutoCloseable{
         LOG.debug("Get Checksum for objectName : {}", objectName);
 
         HeadObjectResponse headObjectResponse;
-        try (RetryMetricsCollector collector = new RetryMetricsCollector(OCIMetricKeys.HEAD, retryTimeoutInSeconds, retryResetThresholdInSeconds)) {
+        try (RetryMetricsCollector collector = new RetryMetricsCollector(requestRetryConfiguration, OCIMetricKeys.HEAD)) {
             HeadObjectRequest headObjectRequest = HeadObjectRequest.builder()
                     .bucketName(this.bucket)
                     .namespaceName(this.namespace)
@@ -2261,15 +2396,17 @@ public class BmcDataStore implements AutoCloseable{
         private final long contentLength;
         private final boolean isDirectory;
         private final long modificationTime;
+        private final String eTag;
 
         public FileStatus toFileStatus(long blockSizeInBytes, Path path) {
-            return new FileStatus(
+            return new BmcFileStatus(
                     contentLength,
                     isDirectory,
                     BLOCK_REPLICATION,
                     blockSizeInBytes,
                     modificationTime,
-                    path);
+                    path,
+                    eTag);
         }
     }
 

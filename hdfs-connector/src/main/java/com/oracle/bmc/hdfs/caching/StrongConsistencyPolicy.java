@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2016, 2023, Oracle and/or its affiliates.  All rights reserved.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
  * This software is dual-licensed to you under the Universal Permissive License (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl
  * or Apache License 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose either license.
  */
@@ -7,6 +7,7 @@ package com.oracle.bmc.hdfs.caching;
 
 import javax.ws.rs.core.Response;
 
+import com.oracle.bmc.hdfs.util.FSStreamUtils;
 import com.oracle.bmc.model.Range;
 import com.oracle.bmc.objectstorage.ObjectStorage;
 import com.oracle.bmc.objectstorage.requests.GetObjectRequest;
@@ -102,6 +103,7 @@ public class StrongConsistencyPolicy implements ConsistencyPolicy {
                 object.getETag(),
                 object.getInputStream());
         if (object.get__httpStatusCode__() == Response.Status.NOT_MODIFIED.getStatusCode()) {
+            FSStreamUtils.closeQuietly(object.getInputStream());
             return null;
         }
         return object;
@@ -155,6 +157,8 @@ public class StrongConsistencyPolicy implements ConsistencyPolicy {
             // but in that case, the right thing to do is to throw anyway, so just
             // make the request and don't catch the exception
             GetObjectResponse shortRangeResult = client.getObject(builder.build());
+            // This response validates the cached bytes; no caller receives ownership of its body.
+            FSStreamUtils.closeQuietly(shortRangeResult.getInputStream());
 
             LOG.trace("Etag is still '{}' for '{}', using cached data", previousEtag, key);
 
